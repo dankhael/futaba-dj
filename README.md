@@ -6,10 +6,14 @@ A Discord music bot that streams audio from YouTube (and any other [yt-dlp](http
 
 All commands use the `!` prefix.
 
+For a YouTube `watch?v=...&list=...` link, playback starts at the selected
+video. If it lies beyond the first 100 playlist entries, only that video is
+queued.
+
 | Command | Aliases | Description |
 | --- | --- | --- |
 | `!join` | | Joins the voice channel of the caller. |
-| `!play <url>` | | Streams a URL or search query. Enqueues if something is already playing. |
+| `!play <url>` | | Streams a URL or search query. Enqueues up to 100 playlist entries. |
 | `!playnext <url>` | | Inserts a track at the front of the queue (plays next). |
 | `!skip` | `!next` | Skips the current track; the queue advances automatically. |
 | `!pause` | | Pauses playback. |
@@ -25,8 +29,9 @@ All commands use the `!` prefix.
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.10+
 - [FFmpeg](https://ffmpeg.org/) on `PATH`
+- [Deno](https://deno.com/) on `PATH` for YouTube signature challenges (included in the Docker image)
 - A Discord bot token with the **Message Content** privileged intent enabled in the [Discord developer portal](https://discord.com/developers/applications)
 
 ## Running locally
@@ -43,11 +48,14 @@ A `.env` file at the repo root with `DISCORD_TOKEN=...` is also picked up automa
 
 ```bash
 cp .env.example .env   # set DISCORD_TOKEN
-docker compose up -d --build
+docker compose build --no-cache bot
+docker compose up -d
 docker compose logs -f
 ```
 
-The image is based on `python:3.12-slim` and installs FFmpeg via apt.
+The image is based on `python:3.12-slim` and includes FFmpeg and Deno. Use
+`docker compose build --no-cache bot` when refreshing yt-dlp; a normal rebuild
+can reuse the pip installation layer.
 
 ### YouTube cookies (required on VPS / datacenter IPs)
 
@@ -64,7 +72,8 @@ exported as a Netscape `cookies.txt` next to `docker-compose.yml`
 4. `scp cookies.txt vps:/root/futaba_dj/cookies.txt && docker compose restart`.
 
 An empty or missing `cookies.txt` is ignored, so local runs on a
-residential IP keep working without one.
+residential IP keep working without one. The bot opens a fresh yt-dlp session
+per extraction and saves rotated cookies when that session closes.
 
 ### PO Token provider (fixes silent 403 skips)
 
@@ -74,7 +83,7 @@ them with `HTTP 403` — the bot says "Now playing" but FFmpeg dies before
 the first frame. `docker-compose.yml` therefore runs a
 [`bgutil-ytdlp-pot-provider`](https://github.com/Brainicism/bgutil-ytdlp-pot-provider)
 sidecar and points yt-dlp at it via `YTDL_POT_PROVIDER_URL`. Nothing to
-configure; just `docker compose up -d --build`.
+configure; run `docker compose build --no-cache bot` then `docker compose up -d`.
 
 Keep the image tag in `docker-compose.yml` and the plugin version in
 `requirements.txt` identical — mismatched versions fail silently.
@@ -125,20 +134,26 @@ cogs/
   music.py                   # the Music cog with all !-commands
 services/
   track_source.py            # yt-dlp + FFmpeg adapter (TrackSource, TrackInfo)
+  ytdl_config.py             # yt-dlp options and environment configuration
+  loop_control.py            # loop mode transitions
+  po_token_cache.py          # PO Token retry cache invalidation
   guild_queue.py             # pure-data per-guild queue (GuildQueue, LoopMode, registry)
 tests/
-  test_guild_queue.py        # 24 unit tests for the queue
-  test_track_source.py       # 9 unit tests for the yt-dlp adapter, with FakeYoutubeDL
+  test_guild_queue.py        # queue state tests
+  test_music_playback.py     # concurrent playback regression tests
+  test_stream_preflight.py   # HTTP stream checks
+  test_track_source.py       # yt-dlp adapter tests
 ```
 
 `services/guild_queue.py` deliberately has no `discord` or `yt_dlp` imports so the queue is unit-testable without the voice stack.
 
 ## How it works
 
-`TrackSource` is the project's owned wrapper around yt-dlp + FFmpeg. It runs in two phases so the queue stays responsive without paying the cost of resolving stream URLs that may expire:
+`TrackSource` is the project's owned wrapper around yt-dlp + FFmpeg. It resolves metadata when a track is queued and pre-resolves the next stream while the current track plays:
 
 1. **`probe(query)`** — runs yt-dlp's blocking `extract_info` inside `loop.run_in_executor` (so the asyncio event loop keeps servicing Discord heartbeats) and returns a `TrackInfo` for queue display.
-2. **`build_audio(query)`** — re-resolves the stream URL right before playback and hands it to `discord.FFmpegPCMAudio` wrapped in a `PCMVolumeTransformer`. Streaming only — nothing is downloaded to disk.
+2. **`prefetch(query)`** — checks the next stream URL ahead of playback and keeps it for at most five minutes.
+3. **`build_audio(query)`** — uses a recent prefetched URL or resolves it again, then hands it to `discord.FFmpegPCMAudio` wrapped in a `PCMVolumeTransformer`. Streaming only — nothing is downloaded to disk.
 
 The FFmpeg invocation includes `-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5` because yt-dlp's resolved URLs frequently drop mid-stream.
 

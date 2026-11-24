@@ -1,11 +1,11 @@
 services:
   bot:
     build: .
+    init: true
     container_name: futaba_dj
     restart: unless-stopped
     environment:
-      # print() is block-buffered without a TTY; without this `docker logs`
-      # never shows the "Logged in as" line.
+      # Flush output promptly so startup and playback logs appear in docker logs.
       PYTHONUNBUFFERED: "1"
       YTDL_COOKIES_FILE: /app/cookies.txt
       # Without a PO Token the googlevideo CDN refuses ~50% of stream URLs
@@ -18,10 +18,10 @@ services:
     volumes:
       # YouTube blocks datacenter IPs without a logged-in session; export a
       # Netscape cookies.txt (see README) and drop it next to this file.
-      # Mounted read-write: yt-dlp rewrites it to persist rotated cookies.
+      # yt-dlp saves rotated cookies when each extraction session closes.
       - ./cookies.txt:/app/cookies.txt
-    # yt-dlp keeps changing to keep up with YouTube; rebuild (`docker compose
-    # up -d --build`) whenever playback starts failing before debugging code.
+    # yt-dlp keeps changing to keep up with YouTube; rebuild with
+    # `docker compose build --no-cache bot` to refresh dependencies.
     logging:
       driver: json-file
       options:

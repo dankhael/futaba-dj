@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import Any
+from typing import Any, ClassVar
 
+import discord
 import pytest
 
 from services.track_source import (
+    MonitoredAudio,
     StreamRejectedError,
     TrackInfo,
     TrackSource,
@@ -22,6 +24,7 @@ from services.track_source import (
     player_client_ytdl_opts,
     pot_provider_ytdl_opts,
 )
+from services.ytdl_config import _PLAYLIST_YTDL_OPTS, _YTDL_OPTS
 
 
 class FakeYoutubeDL:
@@ -83,7 +86,7 @@ def test_probe_maps_yt_dlp_payload_to_track_info(loop) -> None:
     info = _await(loop, src.probe("query-string", loop=loop, requested_by="alice"))
 
     assert info == TrackInfo(
-        query="query-string",
+        query="https://watch/abc",
         title="Song",
         duration_seconds=215,
         webpage_url="https://watch/abc",
@@ -129,6 +132,14 @@ def test_probe_raises_on_empty_playlist_with_query_in_message(loop) -> None:
     fake = FakeYoutubeDL({"entries": []})
     with pytest.raises(RuntimeError, match=r"'empty-list' contained no entries"):
         _await(loop, TrackSource(fake).probe("empty-list", loop=loop))  # type: ignore[arg-type]
+
+
+def test_probe_skips_unavailable_first_playlist_entry(loop) -> None:
+    fake = FakeYoutubeDL({"entries": [None, {"title": "working", "url": "stream"}]})
+
+    info = _await(loop, TrackSource(fake).probe("playlist", loop=loop))  # type: ignore[arg-type]
+
+    assert info.title == "working"
 
 
 # -- error mapping -----------------------------------------------------------
@@ -220,6 +231,27 @@ def test_probe_many_playlist_url_enumerates_all_entries(loop) -> None:
     ]
     # Single-track extractor must not have been touched for a playlist URL.
     assert track_fake.calls == []
+
+
+def test_playlist_entry_prefers_canonical_page_over_bare_video_id(loop) -> None:
+    playlist = FakeYoutubeDL(
+        {
+            "entries": [
+                {
+                    "title": "Song",
+                    "url": "abc",
+                    "webpage_url": "https://youtube.com/watch?v=abc",
+                }
+            ]
+        }
+    )
+    source = TrackSource(playlist, playlist_ytdl=playlist)  # type: ignore[arg-type]
+
+    infos = _await(
+        loop, source.probe_many("https://youtube.com/playlist?list=x", loop=loop)
+    )
+
+    assert infos[0].query == "https://youtube.com/watch?v=abc"
 
 
 def test_probe_many_skips_unresolved_playlist_entries(loop) -> None:
@@ -391,15 +423,13 @@ def test_resolve_raises_after_exhausting_attempts(loop) -> None:
     assert ytdl.calls == 3
 
 
-def test_resolve_does_not_retry_on_non_403_status(loop) -> None:
-    # 404/5xx are not the PO-token lottery; hand the URL to FFmpeg whose
-    # -reconnect flags deal with transient CDN errors.
+def test_resolve_retries_on_server_error(loop) -> None:
     ytdl = CountingYoutubeDL()
-    probe = FakeStreamStatusProbe([503])
+    probe = FakeStreamStatusProbe([503, 206])
     src = TrackSource(ytdl, stream_status=probe)  # type: ignore[arg-type]
 
-    assert _await(loop, src.resolve_stream_url("q", loop=loop)) == "stream://1"
-    assert ytdl.calls == 1
+    assert _await(loop, src.resolve_stream_url("q", loop=loop)) == "stream://2"
+    assert ytdl.calls == 2
 
 
 def test_resolve_raises_when_payload_has_no_url(loop) -> None:
@@ -557,6 +587,154 @@ def test_probe_never_uses_the_stream_cascade(loop) -> None:
 
     assert info.title == "meta"
     assert restricted.calls == 0
+
+
+def test_external_url_skips_youtube_music_extractor(loop) -> None:
+    first, second = UnavailableYoutubeDL(), CountingYoutubeDL()
+    source = TrackSource(  # type: ignore[arg-type]
+        FakeYoutubeDL({}),
+        stream_status=FakeStreamStatusProbe([206]),
+        stream_ytdls=[first, second],  # type: ignore[list-item]
+    )
+
+    _await(loop, source.resolve_stream_url("https://example.org/audio", loop=loop))
+
+    assert (first.calls, second.calls) == (0, 1)
+
+
+def test_watch_playlist_starts_at_requested_video(loop) -> None:
+    playlist = FakeYoutubeDL(
+        {
+            "entries": [
+                {"title": "A", "url": "https://youtube.com/watch?v=a"},
+                {"title": "B", "url": "https://youtube.com/watch?v=b"},
+                {"title": "C", "url": "https://youtube.com/watch?v=c"},
+            ]
+        }
+    )
+    source = TrackSource(playlist, playlist_ytdl=playlist)  # type: ignore[arg-type]
+
+    infos = _await(
+        loop,
+        source.probe_many("https://youtube.com/watch?v=b&list=xyz", loop=loop),
+    )
+
+    assert [info.title for info in infos] == ["B", "C"]
+
+
+def test_watch_video_beyond_playlist_cap_still_starts_selected_video(loop) -> None:
+    playlist = FakeYoutubeDL(
+        {"entries": [{"title": "A", "url": "https://youtube.com/watch?v=a"}]}
+    )
+    single = FakeYoutubeDL(
+        {"title": "Selected", "webpage_url": "https://youtube.com/watch?v=z"}
+    )
+    source = TrackSource(single, playlist_ytdl=playlist)  # type: ignore[arg-type]
+
+    infos = _await(
+        loop,
+        source.probe_many("https://youtube.com/watch?v=z&list=xyz", loop=loop),
+    )
+
+    assert [info.title for info in infos] == ["Selected"]
+    assert single.calls == [("https://youtube.com/watch?v=z", False)]
+
+
+class FakeAudioSource(discord.AudioSource):
+    def __init__(self, url: str, **opts: str) -> None:
+        self.url = url
+        self.opts = opts
+        self._current_error: Exception | None = RuntimeError("ffmpeg failed")
+
+    def read(self) -> bytes:
+        return b""
+
+    def is_opus(self) -> bool:
+        return False
+
+    def cleanup(self) -> None:
+        pass
+
+
+class FakeEmptyAudioSource(FakeAudioSource):
+    def __init__(self, url: str, **opts: str) -> None:
+        super().__init__(url, **opts)
+        self._current_error = None
+
+
+def test_build_audio_passes_headers_and_exposes_error(loop, monkeypatch) -> None:
+    monkeypatch.setattr(discord, "FFmpegPCMAudio", FakeAudioSource)
+    source = TrackSource(  # type: ignore[arg-type]
+        CountingYoutubeDL(), stream_status=FakeStreamStatusProbe([206])
+    )
+
+    audio = _await(loop, source.build_audio("q", loop=loop, volume=0.5))
+
+    assert isinstance(audio, MonitoredAudio)
+    assert "User-Agent: UA\r\n" in audio.original.opts["before_options"]
+    assert str(audio._current_error) == "ffmpeg failed"
+
+
+def test_prefetch_reuses_one_resolution_at_playback(loop, monkeypatch) -> None:
+    monkeypatch.setattr(discord, "FFmpegPCMAudio", FakeAudioSource)
+    extractor = CountingYoutubeDL()
+    source = TrackSource(  # type: ignore[arg-type]
+        extractor, stream_status=FakeStreamStatusProbe([206])
+    )
+    source.prefetch("q", loop=loop)
+
+    _await(loop, source.build_audio("q", loop=loop, volume=0.5))
+
+    assert extractor.calls == 1
+
+
+def test_zero_frame_source_reports_failure(loop, monkeypatch) -> None:
+    monkeypatch.setattr(discord, "FFmpegPCMAudio", FakeEmptyAudioSource)
+    source = TrackSource(  # type: ignore[arg-type]
+        CountingYoutubeDL(), stream_status=FakeStreamStatusProbe([206])
+    )
+
+    audio = _await(loop, source.build_audio("q", loop=loop, volume=0.5))
+    assert audio.read() == b""
+    assert str(audio._current_error) == "FFmpeg returned no audio frames"
+
+
+def test_single_and_playlist_extractors_have_bounded_item_counts() -> None:
+    assert _YTDL_OPTS["playlist_items"] == "1"
+    assert _PLAYLIST_YTDL_OPTS["playlist_items"] == "1-100"
+    assert "nocheckcertificate" not in _YTDL_OPTS
+
+
+class FakeCookieSession:
+    sessions: ClassVar[list[FakeCookieSession]] = []
+
+    def __init__(self, params: dict[str, str]) -> None:
+        self.params = params
+        self.closed = False
+        self.sessions.append(self)
+
+    def __enter__(self) -> FakeCookieSession:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.closed = True
+
+    def extract_info(self, query: str, *, download: bool) -> dict[str, str]:
+        return {"title": query}
+
+
+def test_cookie_extraction_closes_session_to_save_rotation(monkeypatch) -> None:
+    import services.track_source as source_module
+
+    FakeCookieSession.sessions.clear()
+    monkeypatch.setattr(source_module.yt_dlp, "YoutubeDL", FakeCookieSession)
+    original = FakeCookieSession({"cookiefile": "cookies.txt"})
+
+    result = source_module._extract_sync(original, "song")
+
+    assert result == {"title": "song"}
+    assert len(FakeCookieSession.sessions) == 2
+    assert FakeCookieSession.sessions[-1].closed
 
 
 # --- player_client_ytdl_opts -------------------------------------------------

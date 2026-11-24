@@ -71,7 +71,8 @@ def test_probe_sends_range_header_and_extractor_headers(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "rejected"), [(403, True), (200, False), (206, False), (404, False)]
+    ("status", "rejected"),
+    [(403, True), (404, True), (429, True), (500, True), (200, False), (206, False)],
 )
-def test_is_stream_rejected_only_on_403(status: int, rejected: bool) -> None:
+def test_is_stream_rejected_on_http_errors(status: int, rejected: bool) -> None:
     assert is_stream_rejected(status) is rejected

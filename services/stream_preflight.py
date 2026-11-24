@@ -20,7 +20,6 @@ from collections.abc import Mapping
 from typing import Protocol
 
 _PREFLIGHT_TIMEOUT_SECONDS = 10
-_REJECTED_STATUS = 403
 
 
 class StreamStatusProbe(Protocol):
@@ -54,5 +53,5 @@ def urllib_stream_status(url: str, headers: Mapping[str, str]) -> int:
 
 
 def is_stream_rejected(status: int) -> bool:
-    """True when the CDN refused the URL and re-extraction is worth a try."""
-    return status == _REJECTED_STATUS
+    """True unless the CDN returned a successful HTTP response."""
+    return not 200 <= status < 300
