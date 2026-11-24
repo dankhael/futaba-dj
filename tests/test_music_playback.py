@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 from types import SimpleNamespace
 
 import discord
@@ -30,6 +31,7 @@ class FakeTyping:
 class FakeVoice:
     def __init__(self) -> None:
         self.guild = SimpleNamespace(id=1)
+        self.guild.voice_client = self
         self.channel = "voice"
         self.started: list[str] = []
         self.after = None
@@ -46,6 +48,8 @@ class FakeVoice:
         return False
 
     def play(self, audio: str, *, after: object) -> None:
+        if not self.connected:
+            raise RuntimeError("Not connected")
         if self.is_playing():
             raise RuntimeError("Already playing audio")
         self.started.append(audio)
@@ -53,6 +57,7 @@ class FakeVoice:
 
     async def disconnect(self) -> None:
         self.connected = False
+        self.guild.voice_client = None
 
     async def move_to(self, channel: str) -> None:
         self.channel = channel
@@ -83,6 +88,8 @@ class FakeSource:
         self.broken: set[str] = set()
         self.build_attempts = 0
         self.max_build_attempts: int | None = None
+        self.prefetched: list[str] = []
+        self.cancelled_prefetches: list[str] = []
 
     async def probe_many(self, query: str, **_kwargs: object) -> list[TrackInfo]:
         return [track(query)]
@@ -104,7 +111,10 @@ class FakeSource:
         return query
 
     def prefetch(self, query: str, **_kwargs: object) -> None:
-        pass
+        self.prefetched.append(query)
+
+    def cancel_prefetch(self, query: str, **_kwargs: object) -> None:
+        self.cancelled_prefetches.append(query)
 
 
 class FakeTransformer:
@@ -131,6 +141,7 @@ def test_concurrent_play_does_not_advance_twice() -> None:
         a = asyncio.create_task(Music.play.callback(cog, first, url="A"))
         await source.loading.wait()
         b = asyncio.create_task(Music.play.callback(cog, second, url="B"))
+        await asyncio.wait_for(b, 1)
         source.release.set()
         await asyncio.gather(a, b)
         assert voice.started == ["A"]
@@ -184,6 +195,60 @@ def test_stop_during_loading_cancels_start_and_clears_queue() -> None:
     asyncio.run(scenario())
 
 
+class FailThenWaitSource(FakeSource):
+    async def build_audio(self, query: str, **_kwargs: object) -> str:
+        self.build_attempts += 1
+        if query == "bad":
+            raise RuntimeError("broken")
+        self.loading.set()
+        await self.release.wait()
+        return query
+
+
+def test_stop_during_retry_cancels_later_track() -> None:
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FailThenWaitSource()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            source,
+            GuildQueueRegistry(),
+        )
+        ctx = FakeContext(voice)
+        cog._queues.for_guild(1).enqueue(track("good"))
+        playing = asyncio.create_task(Music.play.callback(cog, ctx, url="bad"))
+        await source.loading.wait()
+        await asyncio.wait_for(Music.stop.callback(cog, ctx), 1)
+        source.release.set()
+        await playing
+        assert voice.started == []
+        assert not voice.connected
+        assert not cog._queues.for_guild(1).pending
+
+    asyncio.run(scenario())
+
+
+def test_stop_does_not_wait_for_broken_playlist() -> None:
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FakeSource()
+        source.release.set()
+        source.broken = {"bad"}
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            source,
+            GuildQueueRegistry(),
+        )
+        ctx = FakeContext(voice)
+        for _ in range(50):
+            cog._queues.for_guild(1).enqueue(track("bad"))
+        playing = asyncio.create_task(Music.play.callback(cog, ctx, url="bad"))
+        await source.loading.wait()
+        await asyncio.wait_for(Music.stop.callback(cog, ctx), 1)
+        await playing
+        assert source.build_attempts < 51
+
+    asyncio.run(scenario())
+
+
 def test_failed_skip_announcement_does_not_block_next_track() -> None:
     async def scenario() -> None:
         voice, source = FakeVoice(), FakeSource()
@@ -220,6 +285,77 @@ def test_queue_message_stays_within_discord_limit() -> None:
         assert len(ctx.messages[0]) <= 2000
 
     asyncio.run(scenario())
+
+
+def test_long_volume_error_stays_within_discord_limit() -> None:
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FakeSource()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            source,
+            GuildQueueRegistry(),
+        )
+        ctx = FakeContext(voice)
+        await Music.volume.callback(cog, ctx, level=int("9" * 2048))
+        cog._announce_channels[1] = ctx
+        await cog._announce_skip(1, track("x" * 2100), RuntimeError("bad"))
+
+        assert all(len(message) <= 2000 for message in ctx.messages)
+
+    asyncio.run(scenario())
+
+
+def test_track_loop_prefetches_current_track() -> None:
+    voice, source = FakeVoice(), FakeSource()
+    cog = Music(SimpleNamespace(loop=None), source, GuildQueueRegistry())
+    queue = cog._queues.for_guild(voice.guild.id)
+    queue.current = track("current")
+    queue.enqueue(track("next"))
+    queue.loop_mode = LoopMode.TRACK
+
+    cog._prefetch_next(voice.guild.id, queue)
+
+    assert source.prefetched == ["current"]
+
+
+def test_queue_edits_replace_or_cancel_prefetch() -> None:
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FakeSource()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            source,
+            GuildQueueRegistry(),
+        )
+        ctx = FakeContext(voice)
+        queue = cog._queues.for_guild(1)
+        queue.enqueue(track("first"))
+        queue.enqueue(track("second"))
+        cog._prefetch_next(1, queue)
+
+        await Music.remove.callback(cog, ctx, position="1")
+        assert source.cancelled_prefetches == ["first"]
+        assert source.prefetched[-1] == "second"
+
+        await Music.clear.callback(cog, ctx)
+        assert source.cancelled_prefetches == ["first", "second"]
+
+    asyncio.run(scenario())
+
+
+def test_playlist_limit_is_disclosed() -> None:
+    message = Music._queued_response([track("item")] * 100, 1)
+
+    assert "first 100 playlist entries" in message
+
+
+def test_cog_registers_inherited_commands() -> None:
+    cog = Music(SimpleNamespace(loop=None), FakeSource(), GuildQueueRegistry())
+
+    names = {command.name for command in cog.get_commands()}
+    listeners = {name for name, _ in cog.get_listeners()}
+
+    assert {"join", "play", "playnext", "stop", "queue", "volume"} <= names
+    assert "on_voice_state_update" in listeners
 
 
 def test_late_callback_does_not_advance_new_playback() -> None:
@@ -290,6 +426,7 @@ def test_bot_kick_discards_old_queue() -> None:
         cog = Music(bot, source, GuildQueueRegistry())
         old = cog._queues.for_guild(1)
         old.enqueue(track("old"))
+        voice.guild.voice_client = None
         member = SimpleNamespace(id=5, guild=voice.guild)
         await cog.on_voice_state_update(
             member,
@@ -303,7 +440,117 @@ def test_bot_kick_discards_old_queue() -> None:
     asyncio.run(scenario())
 
 
-def test_empty_voice_channel_disconnects_and_discards_queue() -> None:
+def test_transient_voice_disconnect_keeps_queue() -> None:
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FakeSource()
+        bot = SimpleNamespace(
+            loop=asyncio.get_running_loop(), user=SimpleNamespace(id=5)
+        )
+        cog = Music(bot, source, GuildQueueRegistry())
+        queue = cog._queues.for_guild(1)
+        queue.current = track("playing")
+        queue.enqueue(track("next"))
+        member = SimpleNamespace(id=5, guild=voice.guild)
+        await cog.on_voice_state_update(
+            member,
+            SimpleNamespace(channel="voice"),
+            SimpleNamespace(channel=None),
+        )
+        assert cog._queues.for_guild(1) is queue
+        assert queue.current.title == "playing"
+        assert [item.title for item in queue.pending] == ["next"]
+
+    asyncio.run(scenario())
+
+
+def test_voice_reconnect_resumes_pending_track() -> None:
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FakeSource()
+        source.release.set()
+        bot = SimpleNamespace(
+            loop=asyncio.get_running_loop(), user=SimpleNamespace(id=5)
+        )
+        cog = Music(bot, source, GuildQueueRegistry())
+        queue = cog._queues.for_guild(1)
+        queue.enqueue(track("next"))
+        member = SimpleNamespace(id=5, guild=voice.guild)
+
+        await cog.on_voice_state_update(
+            member,
+            SimpleNamespace(channel=None),
+            SimpleNamespace(channel="voice"),
+        )
+        for _ in range(10):
+            if voice.started:
+                break
+            await asyncio.sleep(0.01)
+
+        assert voice.started == ["next"]
+        assert cog._queues.for_guild(1) is queue
+
+    asyncio.run(scenario())
+
+
+def test_voice_reconnect_during_load_starts_same_track() -> None:
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FakeSource()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            source,
+            GuildQueueRegistry(),
+        )
+        ctx = FakeContext(voice)
+        playing = asyncio.create_task(Music.play.callback(cog, ctx, url="A"))
+        await source.loading.wait()
+        voice.connected = False
+        source.release.set()
+        await asyncio.sleep(0)
+        voice.connected = True
+        await asyncio.wait_for(playing, 1)
+        assert voice.started == ["A"]
+        assert cog._queues.for_guild(1).current.title == "A"
+
+    asyncio.run(scenario())
+
+
+class DropBeforePlayVoice(FakeVoice):
+    def __init__(self) -> None:
+        super().__init__()
+        self.dropped = asyncio.Event()
+
+    def play(self, audio: str, *, after: object) -> None:
+        if not self.dropped.is_set():
+            self.connected = False
+            self.dropped.set()
+        super().play(audio, after=after)
+
+
+def test_voice_drop_just_before_play_retries_same_track() -> None:
+    async def scenario() -> None:
+        voice, source = DropBeforePlayVoice(), FakeSource()
+        source.release.set()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            source,
+            GuildQueueRegistry(),
+        )
+        ctx = FakeContext(voice)
+        playing = asyncio.create_task(Music.play.callback(cog, ctx, url="A"))
+        await voice.dropped.wait()
+        voice.connected = True
+        await asyncio.wait_for(playing, 1)
+
+        assert voice.started == ["A"]
+        assert source.build_attempts == 2
+
+    asyncio.run(scenario())
+
+
+def test_empty_voice_channel_disconnects_and_discards_queue(monkeypatch) -> None:
+    import cogs.music_voice as music_module
+
+    monkeypatch.setattr(music_module, "_EMPTY_VOICE_GRACE_SECONDS", 0)
+
     async def scenario() -> None:
         voice, source = FakeVoice(), FakeSource()
         voice.channel = SimpleNamespace(members=[])
@@ -316,9 +563,36 @@ def test_empty_voice_channel_disconnects_and_discards_queue() -> None:
         old.enqueue(track("old"))
         member = SimpleNamespace(id=9, guild=voice.guild)
         await cog.on_voice_state_update(member, SimpleNamespace(), SimpleNamespace())
+        await asyncio.wait_for(cog._empty_voice_tasks[1], 1)
 
         assert not voice.connected
         assert cog._queues.for_guild(1) is not old
+
+    asyncio.run(scenario())
+
+
+def test_listener_rejoins_during_grace_period_keeps_queue(monkeypatch) -> None:
+    import cogs.music_voice as music_module
+
+    monkeypatch.setattr(music_module, "_EMPTY_VOICE_GRACE_SECONDS", 0.01)
+
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FakeSource()
+        channel = SimpleNamespace(members=[])
+        voice.channel = channel
+        bot = SimpleNamespace(
+            loop=asyncio.get_running_loop(), user=SimpleNamespace(id=5)
+        )
+        cog = Music(bot, source, GuildQueueRegistry())
+        queue = cog._queues.for_guild(1)
+        member = SimpleNamespace(id=9, guild=voice.guild)
+        await cog.on_voice_state_update(member, SimpleNamespace(), SimpleNamespace())
+        channel.members.append(SimpleNamespace(bot=False))
+        await cog.on_voice_state_update(member, SimpleNamespace(), SimpleNamespace())
+        await asyncio.sleep(0.02)
+
+        assert voice.connected
+        assert cog._queues.for_guild(1) is queue
 
     asyncio.run(scenario())
 
@@ -340,6 +614,32 @@ def test_finished_track_advances_after_voice_reconnects() -> None:
         voice.connected = True
         await asyncio.wait_for(advancing, 1)
         assert voice.started == ["next"]
+
+    asyncio.run(scenario())
+
+
+def test_audio_thread_callback_advances_queue() -> None:
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FakeSource()
+        source.release.set()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            source,
+            GuildQueueRegistry(),
+        )
+        ctx = FakeContext(voice)
+        await Music.play.callback(cog, ctx, url="A")
+        cog._queues.for_guild(1).enqueue(track("B"))
+        voice.started.clear()
+        thread = threading.Thread(target=voice.after, args=(None,))
+        thread.start()
+        thread.join()
+        for _ in range(10):
+            if voice.started:
+                break
+            await asyncio.sleep(0.01)
+
+        assert voice.started == ["B"]
 
     asyncio.run(scenario())
 

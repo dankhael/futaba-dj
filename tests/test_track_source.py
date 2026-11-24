@@ -8,6 +8,8 @@ External I/O is replaced with a named ``FakeYoutubeDL`` per CLAUDE.md.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import logging
 import threading
 from typing import Any, ClassVar
 
@@ -293,7 +295,7 @@ def test_probe_many_raises_on_empty_playlist(loop) -> None:
 
 
 def test_probe_many_detects_list_param_on_watch_url(loop) -> None:
-    """``youtu.be/ID?list=...`` should route through the playlist extractor."""
+    """A short URL keeps its selected video when the playlist lacks it."""
     track_fake = FakeYoutubeDL({"title": "would-be-single", "url": "u"})
     playlist_fake = FakeYoutubeDL(
         {"entries": [{"title": "from-list", "url": "https://youtu.be/x"}]}
@@ -302,8 +304,37 @@ def test_probe_many_detects_list_param_on_watch_url(loop) -> None:
 
     infos = _await(loop, src.probe_many("https://youtu.be/abc?list=PLxyz", loop=loop))
 
-    assert [i.title for i in infos] == ["from-list"]
-    assert track_fake.calls == []
+    assert [i.title for i in infos] == ["would-be-single"]
+    assert track_fake.calls == [("https://www.youtube.com/watch?v=abc", False)]
+
+
+def test_short_playlist_starts_at_selected_video(loop) -> None:
+    playlist = FakeYoutubeDL(
+        {
+            "entries": [
+                {"title": "first", "url": "https://youtu.be/a"},
+                {"title": "selected", "url": "https://youtu.be/b"},
+            ]
+        }
+    )
+    source = TrackSource(playlist, playlist_ytdl=playlist)  # type: ignore[arg-type]
+
+    infos = _await(loop, source.probe_many("https://youtu.be/b?list=PLx", loop=loop))
+
+    assert [info.title for info in infos] == ["selected"]
+
+
+def test_watch_video_survives_unavailable_playlist(loop) -> None:
+    video = FakeYoutubeDL({"title": "selected", "url": "stream://x"})
+    playlist = FakeYoutubeDL(ValueError("private list"))
+    source = TrackSource(video, playlist_ytdl=playlist)  # type: ignore[arg-type]
+
+    infos = _await(
+        loop, source.probe_many("https://youtube.com/watch?v=b&list=WL", loop=loop)
+    )
+
+    assert [info.title for info in infos] == ["selected"]
+    assert video.calls == [("https://youtube.com/watch?v=b", False)]
 
 
 # -- threading invariant -----------------------------------------------------
@@ -321,6 +352,62 @@ def test_probe_runs_extract_info_off_the_event_loop_thread(loop) -> None:
 
     assert capture.thread is not None
     assert capture.thread is not main_thread
+
+
+def test_cookie_save_error_does_not_discard_successful_extraction(monkeypatch) -> None:
+    import services.track_source as module
+    from services.ytdl_session_pool import YtdlSessionPool
+
+    class Session:
+        def __init__(self, params: dict[str, str]) -> None:
+            self.params = params
+
+        def extract_info(self, query: str, *, download: bool) -> dict[str, str]:
+            return {"url": query}
+
+        def save_cookies(self) -> None:
+            raise PermissionError("read-only cookies")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(module.yt_dlp, "YoutubeDL", Session)
+    pool = YtdlSessionPool(logging.getLogger("test.cookies"))
+
+    assert pool.extract(Session({"cookiefile": "cookies.txt"}), "q") == {"url": "q"}
+    pool.close()
+
+
+def test_cookie_extractions_can_overlap(monkeypatch) -> None:
+    import services.track_source as module
+    from services.ytdl_session_pool import YtdlSessionPool
+
+    barrier = threading.Barrier(2, timeout=1)
+
+    class Session:
+        def __init__(self, params: dict[str, str]) -> None:
+            self.params = params
+
+        def extract_info(self, query: str, *, download: bool) -> dict[str, str]:
+            barrier.wait()
+            return {"url": query}
+
+        def close(self) -> None:
+            pass
+
+        def save_cookies(self) -> None:
+            pass
+
+    monkeypatch.setattr(module.yt_dlp, "YoutubeDL", Session)
+    extractor = Session({"cookiefile": "cookies.txt"})
+    pool = YtdlSessionPool(logging.getLogger("test.cookies"))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+        a = workers.submit(pool.extract, extractor, "a")
+        b = workers.submit(pool.extract, extractor, "b")
+        assert a.result() == {"url": "a"}
+        assert b.result() == {"url": "b"}
+    pool.close()
 
 
 # --- cookie_ytdl_opts --------------------------------------------------------
@@ -430,6 +517,70 @@ def test_resolve_retries_on_server_error(loop) -> None:
 
     assert _await(loop, src.resolve_stream_url("q", loop=loop)) == "stream://2"
     assert ytdl.calls == 2
+
+
+def test_resolve_backs_off_after_rate_limit(loop, monkeypatch) -> None:
+    import services.track_source as module
+
+    delays: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(module.asyncio, "sleep", record_sleep)
+    source = TrackSource(
+        CountingYoutubeDL(), stream_status=FakeStreamStatusProbe([429, 429, 206])
+    )  # type: ignore[arg-type]
+
+    assert _await(loop, source.resolve_stream_url("q", loop=loop)) == "stream://3"
+    assert delays == [1.0, 2.0]
+
+
+def test_old_prefetch_is_revalidated_and_reused(loop) -> None:
+    import time
+
+    from services.track_source import ResolvedStream
+
+    ytdl = CountingYoutubeDL()
+    source = TrackSource(ytdl, stream_status=FakeStreamStatusProbe([206]))  # type: ignore[arg-type]
+    source._prepared["q"] = (
+        time.monotonic() - 301,
+        ResolvedStream("stream://cached", {}),
+    )
+
+    stream = _await(loop, source._stream_for_playback("q", loop=loop))
+
+    assert stream.url == "stream://cached"
+    assert ytdl.calls == 0
+
+
+def test_rejected_prefetch_falls_back_to_fresh_resolution(loop) -> None:
+    import time
+
+    from services.track_source import ResolvedStream
+
+    ytdl = CountingYoutubeDL()
+    source = TrackSource(ytdl, stream_status=FakeStreamStatusProbe([403, 206]))  # type: ignore[arg-type]
+    source._prepared["q"] = (time.monotonic(), ResolvedStream("stream://old", {}))
+
+    stream = _await(loop, source._stream_for_playback("q", loop=loop))
+
+    assert stream.url == "stream://1"
+    assert ytdl.calls == 1
+
+
+def test_prefetch_cancel_keeps_other_guilds_subscription(loop) -> None:
+    source = TrackSource(CountingYoutubeDL())  # type: ignore[arg-type]
+    source.prefetch("q", loop=loop, guild_id=1)
+    source.prefetch("q", loop=loop, guild_id=2)
+    task = source._inflight["q"]
+
+    source.cancel_prefetch("q", guild_id=1)
+    assert not task.cancelled()
+
+    source.cancel_prefetch("q", guild_id=2)
+    _await(loop, asyncio.sleep(0))
+    assert task.cancelled()
 
 
 def test_resolve_raises_when_payload_has_no_url(loop) -> None:
@@ -679,7 +830,7 @@ def test_prefetch_reuses_one_resolution_at_playback(loop, monkeypatch) -> None:
     monkeypatch.setattr(discord, "FFmpegPCMAudio", FakeAudioSource)
     extractor = CountingYoutubeDL()
     source = TrackSource(  # type: ignore[arg-type]
-        extractor, stream_status=FakeStreamStatusProbe([206])
+        extractor, stream_status=FakeStreamStatusProbe([206, 206])
     )
     source.prefetch("q", loop=loop)
 
@@ -705,12 +856,23 @@ def test_single_and_playlist_extractors_have_bounded_item_counts() -> None:
     assert "nocheckcertificate" not in _YTDL_OPTS
 
 
+def test_default_extractors_use_python_logger() -> None:
+    source = TrackSource.with_defaults()
+    try:
+        assert isinstance(source._ytdl.params["logger"], logging.Logger)
+        assert isinstance(source._playlist_ytdl.params["logger"], logging.Logger)
+    finally:
+        source.close()
+
+
 class FakeCookieSession:
     sessions: ClassVar[list[FakeCookieSession]] = []
 
     def __init__(self, params: dict[str, str]) -> None:
         self.params = params
         self.closed = False
+        self.saved = 0
+        self.extract_calls = 0
         self.sessions.append(self)
 
     def __enter__(self) -> FakeCookieSession:
@@ -719,22 +881,39 @@ class FakeCookieSession:
     def __exit__(self, *_exc: object) -> None:
         self.closed = True
 
+    def close(self) -> None:
+        if self.params.get("cookiefile"):
+            self.saved += 1
+        self.closed = True
+
+    def save_cookies(self) -> None:
+        self.saved += 1
+
     def extract_info(self, query: str, *, download: bool) -> dict[str, str]:
+        self.extract_calls += 1
         return {"title": query}
 
 
 def test_cookie_extraction_closes_session_to_save_rotation(monkeypatch) -> None:
     import services.track_source as source_module
+    from services.ytdl_session_pool import YtdlSessionPool
 
     FakeCookieSession.sessions.clear()
     monkeypatch.setattr(source_module.yt_dlp, "YoutubeDL", FakeCookieSession)
     original = FakeCookieSession({"cookiefile": "cookies.txt"})
+    pool = YtdlSessionPool(logging.getLogger("test.cookies"))
 
-    result = source_module._extract_sync(original, "song")
+    result = pool.extract(original, "song")
+    second = pool.extract(original, "another")
 
     assert result == {"title": "song"}
+    assert second == {"title": "another"}
     assert len(FakeCookieSession.sessions) == 2
+    assert FakeCookieSession.sessions[-1].extract_calls == 2
+    assert FakeCookieSession.sessions[-1].saved == 2
+    pool.close()
     assert FakeCookieSession.sessions[-1].closed
+    assert FakeCookieSession.sessions[-1].saved == 2
 
 
 # --- player_client_ytdl_opts -------------------------------------------------

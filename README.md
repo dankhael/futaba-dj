@@ -6,9 +6,9 @@ A Discord music bot that streams audio from YouTube (and any other [yt-dlp](http
 
 All commands use the `!` prefix.
 
-For a YouTube `watch?v=...&list=...` link, playback starts at the selected
-video. If it lies beyond the first 100 playlist entries, only that video is
-queued.
+For a YouTube `watch?v=...&list=...` or `youtu.be/ID?list=...` link,
+playback starts at the selected video. If it lies beyond the first 100
+playlist entries, or the playlist is unavailable, only that video is queued.
 
 | Command | Aliases | Description |
 | --- | --- | --- |
@@ -72,8 +72,8 @@ exported as a Netscape `cookies.txt` next to `docker-compose.yml`
 4. `scp cookies.txt vps:/root/futaba_dj/cookies.txt && docker compose restart`.
 
 An empty or missing `cookies.txt` is ignored, so local runs on a
-residential IP keep working without one. The bot opens a fresh yt-dlp session
-per extraction and saves rotated cookies when that session closes.
+residential IP keep working without one. The bot reuses exclusive yt-dlp
+sessions and saves rotated cookies after each extraction.
 
 ### PO Token provider (fixes silent 403 skips)
 
@@ -131,10 +131,15 @@ Tooling config lives in [`pyproject.toml`](pyproject.toml).
 ```
 bot.py                       # entry point: intents, env, loads cogs, runs the client
 cogs/
-  music.py                   # the Music cog with all !-commands
+  music.py                   # Music cog playback and queue progression
+  music_commands.py          # queue and simple playback commands
+  music_voice.py             # reconnect and empty voice channel lifecycle
 services/
-  track_source.py            # yt-dlp + FFmpeg adapter (TrackSource, TrackInfo)
+  track_source.py            # yt-dlp + FFmpeg adapter
+  track_metadata.py          # playlist metadata and URL selection
+  track_types.py             # TrackInfo and resolved stream values
   ytdl_config.py             # yt-dlp options and environment configuration
+  ytdl_session_pool.py       # reusable exclusive yt-dlp sessions
   loop_control.py            # loop mode transitions
   po_token_cache.py          # PO Token retry cache invalidation
   guild_queue.py             # pure-data per-guild queue (GuildQueue, LoopMode, registry)
@@ -152,8 +157,8 @@ tests/
 `TrackSource` is the project's owned wrapper around yt-dlp + FFmpeg. It resolves metadata when a track is queued and pre-resolves the next stream while the current track plays:
 
 1. **`probe(query)`** — runs yt-dlp's blocking `extract_info` inside `loop.run_in_executor` (so the asyncio event loop keeps servicing Discord heartbeats) and returns a `TrackInfo` for queue display.
-2. **`prefetch(query)`** — checks the next stream URL ahead of playback and keeps it for at most five minutes.
-3. **`build_audio(query)`** — uses a recent prefetched URL or resolves it again, then hands it to `discord.FFmpegPCMAudio` wrapped in a `PCMVolumeTransformer`. Streaming only — nothing is downloaded to disk.
+2. **`prefetch(query)`** — checks the next stream URL ahead of playback and keeps it for up to six hours.
+3. **`build_audio(query)`** — rechecks a prefetched URL before playback, resolves a fresh one if it was refused, then hands it to `discord.FFmpegPCMAudio` wrapped in a `PCMVolumeTransformer`. Streaming only — nothing is downloaded to disk.
 
 The FFmpeg invocation includes `-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5` because yt-dlp's resolved URLs frequently drop mid-stream.
 

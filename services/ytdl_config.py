@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import cast
 
-type YtdlOption = str | bool | dict[str, dict[str, list[str]]]
+YtdlOption = str | bool | dict[str, dict[str, list[str]]] | logging.Logger
 
 # Stream extractors are tried in this order; ``None`` means yt-dlp's default
 # client selection. web_music served 20/20 URLs on the VPS (2026-09-19) but

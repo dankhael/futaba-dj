@@ -20,14 +20,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Discord music bot built on `discord.py[voice]` with `commands.Bot` (prefix `!`). Layered into:
 
 - [bot.py](bot.py) — entry point: intents, env, loads cogs, runs the client.
-- [cogs/music.py](cogs/music.py) — `Music` cog with all `!`-commands (`join`, `play`, `playnext`, `skip`, `pause`, `resume`, `stop`, `queue`, `nowplaying`, `remove`, `clear`, `shuffle`, `loop`, `volume`).
+- [cogs/music.py](cogs/music.py) — `Music` cog playback, voice lifecycle, `play`, `playnext`, and `stop`.
+- [cogs/music_commands.py](cogs/music_commands.py) — inherited queue and simple playback commands.
+- [cogs/music_voice.py](cogs/music_voice.py) — inherited voice state listener, reconnect handling, and empty-channel grace period.
 - [services/track_source.py](services/track_source.py) — `TrackSource`, the yt-dlp + FFmpeg adapter owned by this project. `probe()` gets queue metadata, `prefetch()` resolves the next URL, and `build_audio()` starts FFmpeg from a recent URL or resolves a fresh one.
+- [services/track_metadata.py](services/track_metadata.py) and [services/track_types.py](services/track_types.py) — pure track mapping, URL selection, and value types.
 - [services/ytdl_config.py](services/ytdl_config.py) — yt-dlp option sets, cookie path, and PO Token provider configuration.
+- [services/ytdl_session_pool.py](services/ytdl_session_pool.py) — exclusive reusable yt-dlp sessions; cookie writes are serialized after extraction.
 - [services/loop_control.py](services/loop_control.py) — loop-mode transitions and failure handling.
 - [services/po_token_cache.py](services/po_token_cache.py) — best-effort yt-dlp PO Token cache eviction after CDN refusal.
 - [services/guild_queue.py](services/guild_queue.py) — pure-data per-guild `GuildQueue` (loop modes, volume, FIFO + front-jump + remove + shuffle) and a `GuildQueueRegistry` keyed by `guild.id`. No discord/asyncio imports here so the queue is unit-testable in isolation.
 
-Audio pipeline: `TrackSource._extract` runs yt-dlp's blocking `extract_info` in an isolated worker so Discord heartbeats and asyncio DNS work remain responsive, then streams the resolved direct URL through `discord.FFmpegPCMAudio` wrapped in `PCMVolumeTransformer`. Streaming only — files are not downloaded.
+Audio pipeline: `TrackSource._extract` runs yt-dlp's blocking `extract_info` in an isolated worker so Discord heartbeats and asyncio DNS work remain responsive. It borrows an exclusive reusable session, then streams the resolved direct URL through `discord.FFmpegPCMAudio` wrapped in `PCMVolumeTransformer`. Streaming only — files are not downloaded.
 
 Auto-advance: `voice_client.play(after=...)` fires its callback on a discord.py audio thread (not the asyncio loop), so the cog hops back via `asyncio.run_coroutine_threadsafe`. Broken tracks are skipped in a loop (not recursion) so a streak of failures cannot blow the stack.
 

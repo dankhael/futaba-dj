@@ -6,7 +6,8 @@ import asyncio
 import json
 import logging
 import os
-from datetime import UTC, datetime
+import signal
+from datetime import datetime, timezone
 
 import discord
 from discord.ext import commands
@@ -18,7 +19,7 @@ class JsonFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         entry = {
-            "time": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
@@ -54,21 +55,41 @@ def _build_bot() -> commands.Bot:
     )
 
 
-async def _main() -> None:
-    load_dotenv()
+def _configure_logging() -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter())
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
-    bot = _build_bot()
 
-    @bot.event
-    async def on_ready() -> None:
-        logging.getLogger("futaba.bot").info(
-            "logged in as %s (ID: %s)", bot.user, bot.user.id
-        )
 
-    await bot.load_extension("cogs.music")
-    await bot.start(_read_token())
+def _install_shutdown_handler(
+    bot: commands.Bot, loop: asyncio.AbstractEventLoop
+) -> bool:
+    try:
+        loop.add_signal_handler(signal.SIGTERM, lambda: loop.create_task(bot.close()))
+        return True
+    except NotImplementedError:
+        return False
+
+
+async def _main() -> None:
+    load_dotenv()
+    _configure_logging()
+    async with _build_bot() as bot:
+        loop = asyncio.get_running_loop()
+        has_signal_handler = _install_shutdown_handler(bot, loop)
+
+        @bot.event
+        async def on_ready() -> None:
+            logging.getLogger("futaba.bot").info(
+                "logged in as %s (ID: %s)", bot.user, bot.user.id
+            )
+
+        try:
+            await bot.load_extension("cogs.music")
+            await bot.start(_read_token())
+        finally:
+            if has_signal_handler:
+                loop.remove_signal_handler(signal.SIGTERM)
 
 
 if __name__ == "__main__":

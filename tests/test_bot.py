@@ -6,6 +6,9 @@ import asyncio
 import json
 import logging
 
+import pytest
+
+import bot as bot_module
 from bot import JsonFormatter, _build_bot
 
 
@@ -33,3 +36,33 @@ def test_bot_disables_all_mentions() -> None:
             await bot.close()
 
     asyncio.run(scenario())
+
+
+def test_main_closes_bot_when_start_fails(monkeypatch) -> None:
+    class FakeBot:
+        closed = False
+
+        async def __aenter__(self) -> FakeBot:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            self.closed = True
+
+        def event(self, callback: object) -> object:
+            return callback
+
+        async def load_extension(self, _name: str) -> None:
+            pass
+
+        async def start(self, _token: str) -> None:
+            raise RuntimeError("login failed")
+
+    fake = FakeBot()
+    monkeypatch.setattr(bot_module, "_build_bot", lambda: fake)
+    monkeypatch.setattr(bot_module, "_read_token", lambda: "test-token")
+    monkeypatch.setattr(bot_module, "load_dotenv", lambda: None)
+
+    with pytest.raises(RuntimeError, match="login failed"):
+        asyncio.run(bot_module._main())
+
+    assert fake.closed

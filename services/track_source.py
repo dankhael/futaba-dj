@@ -11,12 +11,9 @@ import asyncio
 import concurrent.futures
 import logging
 import shlex
-import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from typing import TypedDict, TypeVar, cast
-from urllib.parse import parse_qs, urlencode, urlsplit
+from typing import TypeVar
 
 import discord
 import yt_dlp
@@ -27,6 +24,16 @@ from services.stream_preflight import (
     is_stream_rejected,
     urllib_stream_status,
 )
+from services.track_metadata import (
+    _first_entry,
+    _from_requested_video,
+    _is_external_url,
+    _is_playlist_query,
+    _playlist_tracks,
+    _selected_video_url,
+    _stream_url_from,
+)
+from services.track_types import ResolvedStream, TrackInfo, YtdlInfo
 from services.ytdl_config import (
     _PLAYLIST_YTDL_OPTS,
     _STREAM_CLIENT_CASCADE,
@@ -35,36 +42,10 @@ from services.ytdl_config import (
     player_client_ytdl_opts,
     pot_provider_ytdl_opts,
 )
+from services.ytdl_session_pool import YtdlSessionPool
 
 _LOG_EXTRACT = logging.getLogger("futaba.track_source")
-_COOKIE_LOCK = threading.Lock()
 _Result = TypeVar("_Result")
-
-
-@dataclass(frozen=True)
-class TrackInfo:
-    """Lightweight metadata used by the queue and display layer."""
-
-    query: str  # canonical page URL used for playback
-    title: str
-    duration_seconds: int
-    webpage_url: str
-    requested_by: str
-
-
-class YtdlInfo(TypedDict, total=False):
-    title: str
-    duration: int
-    webpage_url: str
-    url: str
-    http_headers: dict[str, str]
-    entries: list[YtdlInfo | None]
-
-
-@dataclass(frozen=True)
-class ResolvedStream:
-    url: str
-    headers: dict[str, str]
 
 
 class MonitoredAudio(discord.PCMVolumeTransformer):
@@ -88,10 +69,6 @@ class MonitoredAudio(discord.PCMVolumeTransformer):
         return getattr(self.original, "_current_error", None) or self._empty_error
 
 
-# yt-dlp prints noisy bug-report banners on extraction errors; silence them.
-yt_dlp.utils.bug_reports_message = lambda *args, **kwargs: ""
-
-
 class StreamRejectedError(RuntimeError):
     """Every resolved URL for a query was refused by the CDN.
 
@@ -112,7 +89,7 @@ class StreamRejectedError(RuntimeError):
 # per extraction (even with a PO Token), so 3 draws per extractor leave
 # ~12% for tracks that only web_embedded can serve.
 _MAX_STREAM_ATTEMPTS = 3
-_PREPARED_TTL_SECONDS = 300
+_PREPARED_TTL_SECONDS = 6 * 60 * 60
 
 # These reconnect flags exist because yt-dlp's resolved URLs frequently
 # drop mid-stream — keep them when editing the FFmpeg invocation.
@@ -153,18 +130,32 @@ class TrackSource:
         # stays on ``ytdl`` because a catalogue-restricted client would
         # report ordinary videos as unavailable.
         self._stream_ytdls = list(stream_ytdls) if stream_ytdls else [ytdl]
+        self._sessions = YtdlSessionPool(
+            _LOG_EXTRACT, [ytdl, self._playlist_ytdl, *self._stream_ytdls]
+        )
+        self._init_prefetch_state()
+
+    def _init_prefetch_state(self) -> None:
         self._slots = asyncio.Semaphore(4)
         self._prepared: dict[str, tuple[float, ResolvedStream]] = {}
         self._inflight: dict[str, asyncio.Task[ResolvedStream]] = {}
+        self._prefetch_users: dict[str, set[int]] = {}
+        self._consumers: dict[str, int] = {}
 
     def close(self) -> None:
         """Release this source after the cog unloads."""
         for task in self._inflight.values():
             task.cancel()
         self._inflight.clear()
+        self._prefetch_users.clear()
+        self._prepared.clear()
+        self._sessions.close()
 
-    def prefetch(self, query: str, *, loop: asyncio.AbstractEventLoop) -> None:
+    def prefetch(
+        self, query: str, *, loop: asyncio.AbstractEventLoop, guild_id: int = -1
+    ) -> None:
         """Resolve the next stream while the current track is playing."""
+        self._prefetch_users.setdefault(query, set()).add(guild_id)
         cached = self._prepared.get(query)
         if cached and time.monotonic() - cached[0] < _PREPARED_TTL_SECONDS:
             return
@@ -174,14 +165,30 @@ class TrackSource:
         self._inflight[query] = task
         task.add_done_callback(lambda finished: self._finish_prefetch(query, finished))
 
+    def cancel_prefetch(self, query: str, *, guild_id: int) -> None:
+        users = self._prefetch_users.get(query)
+        if users is None:
+            return
+        users.discard(guild_id)
+        if users or self._consumers.get(query, 0):
+            return
+        self._prefetch_users.pop(query, None)
+        self._prepared.pop(query, None)
+        task = self._inflight.pop(query, None)
+        if task is not None:
+            task.cancel()
+
     def _finish_prefetch(self, query: str, task: asyncio.Task[ResolvedStream]) -> None:
-        self._inflight.pop(query, None)
+        if self._inflight.get(query) is task:
+            self._inflight.pop(query, None)
         if task.cancelled():
             return
         try:
             stream = task.result()
         except Exception as exc:
             _LOG_EXTRACT.warning("prefetch failed query=%r error=%s", query, exc)
+            return
+        if query not in self._prefetch_users:
             return
         if len(self._prepared) >= 128:
             self._prepared.pop(next(iter(self._prepared)))
@@ -191,14 +198,51 @@ class TrackSource:
         self, query: str, *, loop: asyncio.AbstractEventLoop
     ) -> ResolvedStream:
         cached = self._prepared.pop(query, None)
-        if cached and time.monotonic() - cached[0] < _PREPARED_TTL_SECONDS:
+        if cached and await self._prefetched_stream_works(cached[1], loop):
             return cached[1]
         task = self._inflight.get(query)
         if task is not None:
+            stream = await self._await_prefetch(query, task, loop)
+            if stream is not None:
+                return stream
+        return await self._resolve_stream(query, loop=loop)
+
+    async def _await_prefetch(
+        self,
+        query: str,
+        task: asyncio.Task[ResolvedStream],
+        loop: asyncio.AbstractEventLoop,
+    ) -> ResolvedStream | None:
+        self._consumers[query] = self._consumers.get(query, 0) + 1
+        try:
             stream = await task
             self._prepared.pop(query, None)
-            return stream
-        return await self._resolve_stream(query, loop=loop)
+            if await self._prefetched_stream_works(stream, loop):
+                return stream
+        except Exception as exc:
+            _LOG_EXTRACT.warning("prefetch unusable query=%r error=%s", query, exc)
+        finally:
+            self._release_prefetch_consumer(query)
+        return None
+
+    def _release_prefetch_consumer(self, query: str) -> None:
+        self._consumers[query] -= 1
+        if self._consumers[query] == 0:
+            self._consumers.pop(query)
+            if not self._prefetch_users.get(query):
+                self._prefetch_users.pop(query, None)
+
+    async def _prefetched_stream_works(
+        self, stream: ResolvedStream, loop: asyncio.AbstractEventLoop
+    ) -> bool:
+        try:
+            status = await self._blocking(
+                loop, self._stream_status, stream.url, stream.headers
+            )
+            return not is_stream_rejected(status)
+        except Exception as exc:
+            _LOG_EXTRACT.warning("prefetch validation failed: %s", exc)
+            return False
 
     async def _blocking(
         self,
@@ -216,10 +260,10 @@ class TrackSource:
     @classmethod
     def with_defaults(cls) -> TrackSource:
         extra = {**cookie_ytdl_opts(), **pot_provider_ytdl_opts()}
-        track_opts = {**_YTDL_OPTS, **extra}
+        track_opts = {**_YTDL_OPTS, **extra, "logger": _LOG_EXTRACT}
         return cls(
             yt_dlp.YoutubeDL(track_opts),
-            yt_dlp.YoutubeDL({**_PLAYLIST_YTDL_OPTS, **extra}),
+            yt_dlp.YoutubeDL({**_PLAYLIST_YTDL_OPTS, **extra, "logger": _LOG_EXTRACT}),
             stream_ytdls=[
                 yt_dlp.YoutubeDL(player_client_ytdl_opts(track_opts, client))
                 for client in _STREAM_CLIENT_CASCADE
@@ -249,29 +293,24 @@ class TrackSource:
         loop: asyncio.AbstractEventLoop,
         requested_by: str = "",
     ) -> list[TrackInfo]:
-        """Return one track or up to 100 flat playlist entries.
-
-        Example:: ``await source.probe_many(url, loop=loop)``
-        """
+        """Return up to 100 tracks; e.g. ``await source.probe_many(url, loop=loop)``."""
         if not _is_playlist_query(query):
             return [await self.probe(query, loop=loop, requested_by=requested_by)]
-        infos = await self._playlist_infos(query, loop, requested_by)
         try:
+            infos = await self._playlist_infos(query, loop, requested_by)
             return _from_requested_video(query, infos)
-        except RuntimeError:
-            return await self._selected_watch_video(query, loop, requested_by)
-
-    async def _selected_watch_video(
-        self, query: str, loop: asyncio.AbstractEventLoop, requested_by: str
-    ) -> list[TrackInfo]:
-        video_id = parse_qs(urlsplit(query).query)["v"][0]
-        selected = urlsplit(query)._replace(query=urlencode({"v": video_id})).geturl()
-        return [await self.probe(selected, loop=loop, requested_by=requested_by)]
+        except Exception:
+            selected = _selected_video_url(query)
+            if selected is None:
+                raise
+            return [await self.probe(selected, loop=loop, requested_by=requested_by)]
 
     async def _playlist_infos(
         self, query: str, loop: asyncio.AbstractEventLoop, requested_by: str
     ) -> list[TrackInfo]:
-        data = await self._blocking(loop, _extract_sync, self._playlist_ytdl, query)
+        data = await self._blocking(
+            loop, self._sessions.extract, self._playlist_ytdl, query
+        )
         return _playlist_tracks(data, query, requested_by)
 
     async def resolve_stream_url(
@@ -322,6 +361,8 @@ class TrackSource:
             if status == 404:
                 break
             evict_cached_po_tokens()
+            if status == 429 and attempt < _MAX_STREAM_ATTEMPTS:
+                await asyncio.sleep(float(attempt))
         raise StreamRejectedError(query, attempt, status)
 
     async def _stream_attempt(
@@ -361,126 +402,5 @@ class TrackSource:
     ) -> YtdlInfo:
         extractor = ytdl if ytdl is not None else self._ytdl
         # Keep yt-dlp's blocking work off the event loop and its DNS executor.
-        data = await self._blocking(loop, _extract_sync, extractor, query)
+        data = await self._blocking(loop, self._sessions.extract, extractor, query)
         return _first_entry(data, query)
-
-
-def _playlist_tracks(data: object, query: str, requested_by: str) -> list[TrackInfo]:
-    entries = _playlist_entries(data, query)
-    infos = [
-        info
-        for entry in entries
-        if (info := _entry_to_track_info(entry, requested_by)) is not None
-    ]
-    if not infos:
-        raise RuntimeError(
-            f"yt-dlp playlist {query!r} had {len(entries)} entries but "
-            f"none yielded a playable URL"
-        )
-    return infos
-
-
-def _playlist_entries(data: object, query: str) -> list[YtdlInfo | None]:
-    if not isinstance(data, dict):
-        raise RuntimeError(
-            f"yt-dlp returned {type(data).__name__} for {query!r}; expected dict"
-        )
-    entries = cast(YtdlInfo, data).get("entries")
-    if not entries:
-        raise RuntimeError(
-            f"yt-dlp playlist {query!r} contained no entries; expected >=1"
-        )
-    return entries
-
-
-def _extract_sync(extractor: yt_dlp.YoutubeDL, query: str) -> object:
-    """Extract with an isolated session; serialize cookie read/write cycles."""
-    if not isinstance(extractor, yt_dlp.YoutubeDL):
-        return extractor.extract_info(query, download=False)
-    if extractor.params.get("cookiefile"):
-        with _COOKIE_LOCK, yt_dlp.YoutubeDL(extractor.params) as session:
-            return session.extract_info(query, download=False)
-    with yt_dlp.YoutubeDL(extractor.params) as session:
-        return session.extract_info(query, download=False)
-
-
-def _first_entry(data: object, query: str) -> YtdlInfo:
-    if not isinstance(data, dict):
-        raise RuntimeError(
-            f"yt-dlp returned {type(data).__name__} for {query!r}; expected dict"
-        )
-    info = cast(YtdlInfo, data)
-    if "entries" not in info:
-        return info
-    entries = info["entries"]
-    if not entries:
-        raise RuntimeError(
-            f"yt-dlp playlist {query!r} contained no entries; expected >=1"
-        )
-    first = next((entry for entry in entries if isinstance(entry, dict)), None)
-    if first is None:
-        raise RuntimeError(f"yt-dlp playlist {query!r} contained no playable entries")
-    return first
-
-
-def _from_requested_video(query: str, infos: list[TrackInfo]) -> list[TrackInfo]:
-    requested = parse_qs(urlsplit(query).query).get("v", [None])[0]
-    if not requested:
-        return infos
-    for index, info in enumerate(infos):
-        video_url = urlsplit(info.webpage_url)
-        video_id = parse_qs(video_url.query).get("v", [None])[0]
-        if requested in (video_id, video_url.path.rsplit("/", 1)[-1]):
-            return infos[index:]
-    raise RuntimeError(
-        f"requested video {requested!r} was not found among "
-        "the first 100 playlist entries"
-    )
-
-
-def _stream_url_from(data: YtdlInfo, query: str) -> str:
-    stream_url = data.get("url")
-    if not stream_url:
-        raise RuntimeError(
-            f"yt-dlp returned no streamable URL for {query!r}; "
-            f"expected dict with non-empty 'url' key, got keys={list(data)}"
-        )
-    return str(stream_url)
-
-
-def _is_playlist_query(query: str) -> bool:
-    """Heuristic: does this look like a YouTube playlist URL?
-
-    Matches both ``/playlist?list=...`` and watch URLs that carry a
-    ``list=`` param (``youtu.be/ID?list=...``). Bare search strings
-    and single-video URLs go through the single-track path.
-    """
-    lower = query.lower()
-    return "list=" in lower or "/playlist" in lower
-
-
-def _is_external_url(query: str) -> bool:
-    host = urlsplit(query).hostname or ""
-    return bool(host) and not (
-        host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
-    )
-
-
-def _entry_to_track_info(entry: YtdlInfo | None, requested_by: str) -> TrackInfo | None:
-    """Map one ``extract_flat`` playlist entry to a TrackInfo.
-
-    Returns ``None`` for entries yt-dlp couldn't resolve (private,
-    deleted, region-blocked) so the caller can skip them silently.
-    """
-    if not isinstance(entry, dict):
-        return None
-    url = entry.get("webpage_url") or entry.get("url")
-    if not url:
-        return None
-    return TrackInfo(
-        query=url,
-        title=entry.get("title") or url,
-        duration_seconds=int(entry.get("duration") or 0),
-        webpage_url=entry.get("webpage_url") or url,
-        requested_by=requested_by,
-    )
