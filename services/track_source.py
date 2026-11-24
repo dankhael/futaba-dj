@@ -11,6 +11,7 @@ import asyncio
 import concurrent.futures
 import logging
 import shlex
+import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import TypeVar
@@ -46,6 +47,7 @@ from services.ytdl_session_pool import YtdlSessionPool
 
 _LOG_EXTRACT = logging.getLogger("futaba.track_source")
 _Result = TypeVar("_Result")
+_WORKER_SLOTS = threading.BoundedSemaphore(4)
 
 
 class MonitoredAudio(discord.PCMVolumeTransformer):
@@ -90,6 +92,7 @@ class StreamRejectedError(RuntimeError):
 # ~12% for tracks that only web_embedded can serve.
 _MAX_STREAM_ATTEMPTS = 3
 _PREPARED_TTL_SECONDS = 6 * 60 * 60
+_PREFETCH_FAILURE_TTL_SECONDS = 30
 
 # These reconnect flags exist because yt-dlp's resolved URLs frequently
 # drop mid-stream — keep them when editing the FFmpeg invocation.
@@ -136,8 +139,8 @@ class TrackSource:
         self._init_prefetch_state()
 
     def _init_prefetch_state(self) -> None:
-        self._slots = asyncio.Semaphore(4)
         self._prepared: dict[str, tuple[float, ResolvedStream]] = {}
+        self._prefetch_failures: dict[str, float] = {}
         self._inflight: dict[str, asyncio.Task[ResolvedStream]] = {}
         self._prefetch_users: dict[str, set[int]] = {}
         self._consumers: dict[str, int] = {}
@@ -149,6 +152,7 @@ class TrackSource:
         self._inflight.clear()
         self._prefetch_users.clear()
         self._prepared.clear()
+        self._prefetch_failures.clear()
         self._sessions.close()
 
     def prefetch(
@@ -158,6 +162,9 @@ class TrackSource:
         self._prefetch_users.setdefault(query, set()).add(guild_id)
         cached = self._prepared.get(query)
         if cached and time.monotonic() - cached[0] < _PREPARED_TTL_SECONDS:
+            return
+        failed_at = self._prefetch_failures.get(query)
+        if failed_at and time.monotonic() - failed_at < _PREFETCH_FAILURE_TTL_SECONDS:
             return
         if query in self._inflight:
             return
@@ -186,8 +193,10 @@ class TrackSource:
         try:
             stream = task.result()
         except Exception as exc:
+            self._prefetch_failures[query] = time.monotonic()
             _LOG_EXTRACT.warning("prefetch failed query=%r error=%s", query, exc)
             return
+        self._prefetch_failures.pop(query, None)
         if query not in self._prefetch_users:
             return
         if len(self._prepared) >= 128:
@@ -250,12 +259,30 @@ class TrackSource:
         func: Callable[..., _Result],
         *args: object,
     ) -> _Result:
-        async with self._slots:
-            worker = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            try:
-                return await loop.run_in_executor(worker, func, *args)
-            finally:
-                worker.shutdown(wait=False, cancel_futures=True)
+        cancelled = threading.Event()
+        worker = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            return await loop.run_in_executor(
+                worker, self._run_limited, cancelled, func, args
+            )
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finally:
+            worker.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def _run_limited(
+        cancelled: threading.Event,
+        func: Callable[..., _Result],
+        args: tuple[object, ...],
+    ) -> _Result:
+        # The permit belongs to the thread, so cancellation cannot release it
+        # while an extraction still runs. Queued cancellations skip the call.
+        with _WORKER_SLOTS:
+            if cancelled.is_set():
+                raise concurrent.futures.CancelledError()
+            return func(*args)
 
     @classmethod
     def with_defaults(cls) -> TrackSource:
@@ -299,7 +326,8 @@ class TrackSource:
         try:
             infos = await self._playlist_infos(query, loop, requested_by)
             return _from_requested_video(query, infos)
-        except Exception:
+        except Exception as exc:
+            _LOG_EXTRACT.warning("playlist probe failed query=%r error=%s", query, exc)
             selected = _selected_video_url(query)
             if selected is None:
                 raise

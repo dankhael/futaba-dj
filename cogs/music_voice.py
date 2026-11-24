@@ -10,6 +10,8 @@ from discord.ext import commands
 
 _LOG_PLAYBACK = logging.getLogger("futaba.playback")
 _EMPTY_VOICE_GRACE_SECONDS = 10
+_VOICE_REMOVAL_GRACE_SECONDS = 3
+_VOICE_REMOVAL_CHECKS = 10
 
 
 class MusicVoiceEvents:
@@ -32,22 +34,60 @@ class MusicVoiceEvents:
         after: discord.VoiceState,
     ) -> None:
         guild_id = member.guild.id
-        if (
-            before.channel is not None
-            and after.channel is None
-            and member.guild.voice_client is None
-        ):
-            self._generations[guild_id] = self._generations.get(guild_id, 0) + 1
-            self._loading.pop(guild_id, None)
-            self._cancel_prefetch(guild_id)
-            self._queues.drop(guild_id)
+        if before.channel is not None and after.channel is None:
+            if member.guild.voice_client is None:
+                self._drop_voice_queue(guild_id)
+            else:
+                self._watch_voice_removal(member.guild)
         elif after.channel is not None:
+            self._cancel_voice_removal(guild_id)
             self._resume_pending(member.guild)
+
+    def _drop_voice_queue(self, guild_id: int) -> None:
+        self._generations[guild_id] = self._generations.get(guild_id, 0) + 1
+        self._loading.pop(guild_id, None)
+        self._cancel_prefetch(guild_id)
+        self._queues.drop(guild_id)
+
+    def _watch_voice_removal(self, guild: discord.Guild) -> None:
+        self._cancel_voice_removal(guild.id)
+        task = self.bot.loop.create_task(
+            self._drop_if_voice_removed(guild, guild.voice_client)
+        )
+        self._voice_removal_tasks[guild.id] = task
+        task.add_done_callback(lambda done: self._voice_removal_done(guild.id, done))
+
+    async def _drop_if_voice_removed(
+        self, guild: discord.Guild, original: discord.VoiceClient | None
+    ) -> None:
+        for _ in range(_VOICE_REMOVAL_CHECKS):
+            await asyncio.sleep(_VOICE_REMOVAL_GRACE_SECONDS)
+            if guild.voice_client is None:
+                self._drop_voice_queue(guild.id)
+                return
+            if guild.voice_client is not original:
+                return
+
+    def _cancel_voice_removal(self, guild_id: int) -> None:
+        task = self._voice_removal_tasks.pop(guild_id, None)
+        if task is not None:
+            task.cancel()
+
+    def _voice_removal_done(self, guild_id: int, task: asyncio.Task[None]) -> None:
+        if self._voice_removal_tasks.get(guild_id) is task:
+            self._voice_removal_tasks.pop(guild_id, None)
+        self._log_reconnect_error(task)
 
     def _resume_pending(self, guild: discord.Guild) -> None:
         voice = guild.voice_client
         queue = self._queues.for_guild(guild.id)
-        if voice is not None and queue.current is None and queue.pending:
+        if (
+            voice is not None
+            and not voice.is_playing()
+            and not voice.is_paused()
+            and guild.id not in self._loading
+            and (queue.current is not None or queue.pending)
+        ):
             task = self.bot.loop.create_task(self._advance_after_finish(voice, queue))
             task.add_done_callback(self._log_reconnect_error)
 
@@ -91,6 +131,13 @@ class MusicVoiceEvents:
             return
         if any(not listener.bot for listener in voice.channel.members):
             return
+        channel = self._announce_channels.get(guild_id)
+        if channel is not None:
+            try:
+                await self._send(channel, "Leaving the empty voice channel.")
+            except Exception:
+                _LOG_PLAYBACK.exception("failed to announce empty voice channel")
+        self._cancel_voice_removal(guild_id)
         self._generations[guild_id] = self._generations.get(guild_id, 0) + 1
         self._loading.pop(guild_id, None)
         self._cancel_prefetch(guild_id)

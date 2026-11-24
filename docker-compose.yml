@@ -7,7 +7,7 @@ services:
     environment:
       # Flush output promptly so startup and playback logs appear in docker logs.
       PYTHONUNBUFFERED: "1"
-      YTDL_COOKIES_FILE: /app/cookies.txt
+      YTDL_COOKIES_FILE: /app/cookie-data/cookies.txt
       # Without a PO Token the googlevideo CDN refuses ~50% of stream URLs
       # with HTTP 403 (silent skips). Unset to run without the provider.
       YTDL_POT_PROVIDER_URL: http://bgutil-provider:4416
@@ -17,9 +17,9 @@ services:
       - bgutil-provider
     volumes:
       # YouTube blocks datacenter IPs without a logged-in session; export a
-      # Netscape cookies.txt (see README) and drop it next to this file.
-      # yt-dlp saves rotated cookies when each extraction session closes.
-      - ./cookies.txt:/app/cookies.txt
+      # Mount the directory: atomic os.replace cannot replace a file bind mount.
+      # See README for migrating an existing cookies.txt into this directory.
+      - ./cookie-data:/app/cookie-data
     # yt-dlp keeps changing to keep up with YouTube; rebuild with
     # `docker compose build --no-cache bot` to refresh dependencies.
     logging:

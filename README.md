@@ -61,19 +61,34 @@ can reuse the pip installation layer.
 
 YouTube answers datacenter IPs with `Sign in to confirm you're not a bot`
 for every yt-dlp player client. The workaround is a logged-in session
-exported as a Netscape `cookies.txt` next to `docker-compose.yml`
-(mounted at `/app/cookies.txt`; override with `YTDL_COOKIES_FILE`).
+exported as a Netscape `cookies.txt` inside `cookie-data/` next to
+`docker-compose.yml` (mounted at `/app/cookie-data/cookies.txt`).
 
 1. Use a **throwaway Google account** — YouTube may flag the account.
 2. In an **incognito window**, log in to youtube.com, then export cookies
    with the "Get cookies.txt LOCALLY" extension (Chrome/Firefox).
 3. Close the incognito window *without* logging out (logging out
    invalidates the exported session).
-4. `scp cookies.txt vps:/root/futaba_dj/cookies.txt && docker compose restart`.
+4. Create `cookie-data/` on the VPS, then copy the export to a temporary
+   name there and rename it to `cookies.txt`. For an existing deployment,
+   move the old root-level `cookies.txt` into `cookie-data/` before starting
+   the updated Compose service. The rename keeps readers from seeing a
+   partially uploaded file. A restart is not needed after replacement.
+
+```bash
+# On the VPS, once when upgrading from the old file mount:
+mkdir -p cookie-data
+mv cookies.txt cookie-data/cookies.txt
+
+# For each later rotation, upload under a temporary name, then rename on the VPS:
+scp cookies.txt vps:/root/futaba_dj/cookie-data/cookies.new
+ssh vps 'mv /root/futaba_dj/cookie-data/cookies.new /root/futaba_dj/cookie-data/cookies.txt'
+```
 
 An empty or missing `cookies.txt` is ignored, so local runs on a
 residential IP keep working without one. The bot reuses exclusive yt-dlp
-sessions and saves rotated cookies after each extraction.
+sessions, reloads externally replaced cookies, and saves rotations only
+when the cookie jar changes. Saves replace the file atomically.
 
 ### PO Token provider (fixes silent 403 skips)
 
@@ -99,7 +114,7 @@ reported in the text channel instead of being skipped silently.
 To check the provider is wired up:
 
 ```bash
-docker compose exec bot yt-dlp -v --cookies /app/cookies.txt \
+docker compose exec bot yt-dlp -v --cookies /app/cookie-data/cookies.txt \
   --extractor-args "youtube:fetch_pot=always" \
   --extractor-args "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416" \
   -g https://www.youtube.com/watch?v=dQw4w9WgXcQ 2>&1 | grep "\[pot"
@@ -140,6 +155,7 @@ services/
   track_types.py             # TrackInfo and resolved stream values
   ytdl_config.py             # yt-dlp options and environment configuration
   ytdl_session_pool.py       # reusable exclusive yt-dlp sessions
+  cookie_store.py            # atomic cookie reload and save
   loop_control.py            # loop mode transitions
   po_token_cache.py          # PO Token retry cache invalidation
   guild_queue.py             # pure-data per-guild queue (GuildQueue, LoopMode, registry)

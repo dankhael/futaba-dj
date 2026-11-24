@@ -3,6 +3,7 @@
 .env
 .env.*
 cookies.txt
+cookie-data/
 sample.mp3
 tests/
 .pytest_cache/

@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 cookies.txt
+cookie-data/
 
 # --- Python bytecode & build artifacts --------------------------------------
 __pycache__/

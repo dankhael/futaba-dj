@@ -36,6 +36,7 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         self._generations: dict[int, int] = {}
         self._loading: dict[int, GuildQueue] = {}
         self._empty_voice_tasks: dict[int, asyncio.Task[None]] = {}
+        self._voice_removal_tasks: dict[int, asyncio.Task[None]] = {}
         self._prefetch_queries: dict[int, str] = {}
 
     def _lock_for(self, guild_id: int) -> asyncio.Lock:
@@ -43,6 +44,8 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
 
     def cog_unload(self) -> None:
         for task in self._empty_voice_tasks.values():
+            task.cancel()
+        for task in self._voice_removal_tasks.values():
             task.cancel()
         self._source.close()
 
@@ -108,6 +111,10 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         audio = await self._source.build_audio(
             nxt.query, loop=self.bot.loop, volume=queue.volume
         )
+        if queue.current is not nxt:
+            if hasattr(audio, "cleanup"):
+                audio.cleanup()
+            return None
         if not await self._wait_for_audio_connection(voice_client, queue, nxt, audio):
             return None
         if not self._audio_ready(voice_client, queue, generation, audio):
@@ -212,22 +219,31 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
     async def _start_next_playable(
         self, voice_client: discord.VoiceClient, queue: GuildQueue
     ) -> TrackInfo | None:
-        """Start the next playable track, skipping failed entries in a loop."""
+        """Iterate over failures so a broken playlist cannot grow the call stack."""
         guild_id = voice_client.guild.id
         generation = self._generations.get(guild_id, 0)
         while voice_client.is_connected():
-            if generation != self._generations.get(guild_id, 0):
-                return None
-            if self._queues.for_guild(guild_id) is not queue:
+            if not self._playback_still_current(guild_id, queue, generation):
                 return None
             try:
-                return await self._start_next(voice_client, queue, generation)
+                started = await self._start_next(voice_client, queue, generation)
+                if started is not None or not queue.pending:
+                    return started
+                await asyncio.sleep(0)
             except Exception as exc:
                 if not await self._handle_start_failure(
                     voice_client, queue, generation, exc
                 ):
                     return None
         return None
+
+    def _playback_still_current(
+        self, guild_id: int, queue: GuildQueue, generation: int
+    ) -> bool:
+        return (
+            generation == self._generations.get(guild_id, 0)
+            and self._queues.for_guild(guild_id) is queue
+        )
 
     async def _handle_start_failure(
         self,
@@ -392,6 +408,8 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
                 or self._queues.for_guild(voice.guild.id) is not queue
             ):
                 return "Playback was stopped."
+            if not voice.is_connected() and queue.pending:
+                return "Voice connection interrupted; track remains queued."
             return _UNAVAILABLE
         suffix = f" (+{count - 1} more queued)" if count > 1 else ""
         limit = " (first 100 playlist entries checked)" if count == 100 else ""
@@ -433,11 +451,23 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
             self._loading[guild_id] = queue
         generation = self._generations.get(guild_id, 0)
         track = await self._run_start(voice, queue)
+        return self._playnext_response(voice, queue, generation, track)
+
+    def _playnext_response(
+        self,
+        voice: discord.VoiceClient,
+        queue: GuildQueue,
+        generation: int,
+        track: TrackInfo | None,
+    ) -> str:
+        guild_id = voice.guild.id
         if (
             generation != self._generations.get(guild_id, 0)
             or self._queues.for_guild(guild_id) is not queue
         ):
             return "Playback was stopped."
+        if track is None and not voice.is_connected() and queue.pending:
+            return "Voice connection interrupted; track remains queued."
         return f"Now playing: **{track.title}**" if track else _UNAVAILABLE
 
     @commands.command(name="stop")
@@ -449,6 +479,7 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
             return
         self._generations[ctx.guild.id] = self._generations.get(ctx.guild.id, 0) + 1
         self._cancel_empty_disconnect(ctx.guild.id)
+        self._cancel_voice_removal(ctx.guild.id)
         self._cancel_prefetch(ctx.guild.id)
         self._loading.pop(ctx.guild.id, None)
         queue = self._queues.for_guild(ctx.guild.id)

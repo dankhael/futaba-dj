@@ -8,6 +8,8 @@ from collections.abc import Sequence
 
 import yt_dlp
 
+from services.cookie_store import CookieSnapshot, CookieStore
+
 
 class YtdlSessionPool:
     """Reuse sessions while keeping each extraction's instance exclusive.
@@ -29,6 +31,7 @@ class YtdlSessionPool:
         self._available: dict[int, list[yt_dlp.YoutubeDL]] = {}
         self._guard = threading.Lock()
         self._cookie_guard = threading.Lock()
+        self._cookies = CookieStore()
         self._closed = False
 
     def extract(self, template: yt_dlp.YoutubeDL, query: str) -> object:
@@ -36,9 +39,12 @@ class YtdlSessionPool:
             return template.extract_info(query, download=False)
         session = self._checkout(template)
         try:
-            return session.extract_info(query, download=False)
+            baseline = self._cookies.checkout(session)
+            try:
+                return session.extract_info(query, download=False)
+            finally:
+                self._save_cookies(session, baseline)
         finally:
-            self._save_cookies(session)
             self._checkin(template, session)
 
     def _checkout(self, template: yt_dlp.YoutubeDL) -> yt_dlp.YoutubeDL:
@@ -50,12 +56,16 @@ class YtdlSessionPool:
                 return available.pop()
         return yt_dlp.YoutubeDL(template.params)
 
-    def _save_cookies(self, session: yt_dlp.YoutubeDL) -> None:
+    def _save_cookies(
+        self, session: yt_dlp.YoutubeDL, baseline: CookieSnapshot | None
+    ) -> None:
         if not session.params.get("cookiefile"):
             return
         try:
             with self._cookie_guard:
-                session.save_cookies()
+                if self._closed:
+                    return
+                self._cookies.save_if_changed(session, baseline)
         except Exception as exc:
             self._logger.warning("yt-dlp cookie save failed: %s", exc)
 

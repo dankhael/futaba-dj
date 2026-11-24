@@ -38,7 +38,13 @@ class MusicCommandExtras:
     async def skip(self, ctx: commands.Context) -> None:
         """Stops the current track; queue advances automatically."""
         voice = ctx.voice_client
-        if voice is None or not (voice.is_playing() or voice.is_paused()):
+        if voice is None:
+            await self._send(ctx, "Nothing is playing.")
+            return
+        if not (voice.is_playing() or voice.is_paused()):
+            if ctx.guild.id in self._loading:
+                await self._skip_loading(ctx)
+                return
             await self._send(ctx, "Nothing is playing.")
             return
         # `stop()` triggers the `after=` callback, which advances the queue.
@@ -47,6 +53,15 @@ class MusicCommandExtras:
         if queue.loop_mode is LoopMode.TRACK:
             queue.current = None
         voice.stop()
+        await self._send(ctx, "Skipped.")
+
+    async def _skip_loading(self, ctx: commands.Context) -> None:
+        queue = self._queue_for(ctx)
+        if queue.current is not None:
+            queue.current = None
+        elif queue.pending:
+            queue.pending.popleft()
+        self._prefetch_next(ctx.guild.id, queue)
         await self._send(ctx, "Skipped.")
 
     @commands.command(name="pause")

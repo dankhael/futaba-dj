@@ -583,6 +583,65 @@ def test_prefetch_cancel_keeps_other_guilds_subscription(loop) -> None:
     assert task.cancelled()
 
 
+def test_failed_prefetch_is_not_retried_on_every_queue_edit(loop) -> None:
+    fake = FakeYoutubeDL(RuntimeError("unavailable"))
+    source = TrackSource(fake)  # type: ignore[arg-type]
+    source.prefetch("q", loop=loop, guild_id=1)
+    _await(loop, asyncio.sleep(0.02))
+
+    for _ in range(5):
+        source.prefetch("q", loop=loop, guild_id=1)
+    _await(loop, asyncio.sleep(0.02))
+
+    assert fake.calls == [("q", False)]
+    source.close()
+
+
+def test_cancelled_extractions_keep_slot_until_worker_finishes() -> None:
+    async def scenario() -> None:
+        source = TrackSource(CountingYoutubeDL())  # type: ignore[arg-type]
+        release = threading.Event()
+        active = 0
+        maximum = 0
+        started = 0
+
+        def slow_extract() -> int:
+            nonlocal active, maximum, started
+            active += 1
+            started += 1
+            maximum = max(maximum, active)
+            assert release.wait(2)
+            active -= 1
+            return started
+
+        loop = asyncio.get_running_loop()
+        tasks = [
+            asyncio.create_task(source._blocking(loop, slow_extract)) for _ in range(4)
+        ]
+        try:
+            for _ in range(100):
+                if started == 4:
+                    break
+                await asyncio.sleep(0.001)
+            assert started == 4
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            fifth = asyncio.create_task(source._blocking(loop, slow_extract))
+            await asyncio.sleep(0.02)
+            assert started == 4
+            release.set()
+            await asyncio.sleep(0.05)
+            assert started == 5, (started, active, maximum)
+            await asyncio.wait_for(fifth, 1)
+            assert maximum == 4
+        finally:
+            release.set()
+            source.close()
+
+    asyncio.run(scenario())
+
+
 def test_resolve_raises_when_payload_has_no_url(loop) -> None:
     fake = FakeYoutubeDL({"title": "no-url"})
     src = TrackSource(fake, stream_status=FakeStreamStatusProbe([206]))  # type: ignore[arg-type]

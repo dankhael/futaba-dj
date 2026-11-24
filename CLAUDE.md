@@ -27,6 +27,7 @@ Discord music bot built on `discord.py[voice]` with `commands.Bot` (prefix `!`).
 - [services/track_metadata.py](services/track_metadata.py) and [services/track_types.py](services/track_types.py) — pure track mapping, URL selection, and value types.
 - [services/ytdl_config.py](services/ytdl_config.py) — yt-dlp option sets, cookie path, and PO Token provider configuration.
 - [services/ytdl_session_pool.py](services/ytdl_session_pool.py) — exclusive reusable yt-dlp sessions; cookie writes are serialized after extraction.
+- [services/cookie_store.py](services/cookie_store.py) — detects external cookie replacement and atomically saves rotated cookies only when a session changed them.
 - [services/loop_control.py](services/loop_control.py) — loop-mode transitions and failure handling.
 - [services/po_token_cache.py](services/po_token_cache.py) — best-effort yt-dlp PO Token cache eviction after CDN refusal.
 - [services/guild_queue.py](services/guild_queue.py) — pure-data per-guild `GuildQueue` (loop modes, volume, FIFO + front-jump + remove + shuffle) and a `GuildQueueRegistry` keyed by `guild.id`. No discord/asyncio imports here so the queue is unit-testable in isolation.

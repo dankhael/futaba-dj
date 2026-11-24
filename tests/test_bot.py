@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import signal
 
 import pytest
 
@@ -66,3 +67,34 @@ def test_main_closes_bot_when_start_fails(monkeypatch) -> None:
         asyncio.run(bot_module._main())
 
     assert fake.closed
+
+
+def test_sigterm_handler_schedules_clean_bot_close() -> None:
+    class FakeLoop:
+        def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+            self.loop = loop
+            self.handler = None
+
+        def add_signal_handler(self, sig: signal.Signals, handler: object) -> None:
+            assert sig is signal.SIGTERM
+            self.handler = handler
+
+        def create_task(self, coro):
+            return self.loop.create_task(coro)
+
+    class FakeBot:
+        closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async def scenario() -> None:
+        loop = FakeLoop(asyncio.get_running_loop())
+        bot = FakeBot()
+        assert bot_module._install_shutdown_handler(bot, loop)
+        assert loop.handler is not None
+        loop.handler()
+        await asyncio.sleep(0)
+        assert bot.closed
+
+    asyncio.run(scenario())
