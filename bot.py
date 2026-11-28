@@ -13,6 +13,8 @@ import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from cogs.help_command import FutabaHelpCommand
+
 
 class JsonFormatter(logging.Formatter):
     """Format one log record as JSON for Docker log collection."""
@@ -64,6 +66,7 @@ def _build_bot() -> commands.Bot:
         command_prefix="!",
         intents=_build_intents(),
         allowed_mentions=discord.AllowedMentions.none(),
+        help_command=FutabaHelpCommand(),
     )
 
 

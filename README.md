@@ -12,6 +12,7 @@ playlist entries, or the playlist is unavailable, only that video is queued.
 
 | Command | Aliases | Description |
 | --- | --- | --- |
+| `!help [command\|category]` | | Opens interactive category pages or shows command details. |
 | `!join` | | Joins the voice channel of the caller. |
 | `!play <url>` | | Streams a URL or search query. Enqueues up to 100 playlist entries. |
 | `!playnext <url>` | | Inserts a track at the front of the queue (plays next). |
@@ -27,6 +28,9 @@ playlist entries, or the playlist is unavailable, only that video is queued.
 | `!shuffle` | | Shuffles the pending queue. |
 | `!loop [off\|track\|queue\|toggle]` | | Sets loop mode. Bare `!loop` cycles modes. |
 | `!volume <0..200>` | `!vol` | Sets playback volume in percent. Persists across queued tracks. |
+
+`!help` opens category pages with navigation buttons. Select a command to
+see its details privately; `!help <command>` posts details in the channel.
 
 The bot leaves voice after 15 minutes without playback. Paused time counts
 as idle time because the bot occupies voice without producing audio; resuming
@@ -191,12 +195,16 @@ Tooling config lives in [`pyproject.toml`](pyproject.toml).
 ```
 bot.py                       # entry point: intents, env, loads cogs, runs the client
 cogs/
+  help_command.py            # custom help routing and argument resolution
+  help_view.py               # interactive navigation and command selection
   music.py                   # Music cog playback and queue progression
   music_commands.py          # queue and simple playback commands
   music_voice.py             # reconnect and empty voice channel lifecycle
   music_idle.py              # idle voice timeout
   music_play.py              # play and stop commands
 services/
+  help_catalog.py            # ordered help categories and command grouping
+  help_embeds.py             # help page, detail, and menu builders
   track_source.py            # yt-dlp + FFmpeg adapter
   track_metadata.py          # playlist metadata and URL selection
   track_types.py             # TrackInfo and resolved stream values

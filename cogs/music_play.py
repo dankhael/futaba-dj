@@ -24,14 +24,22 @@ _UNAVAILABLE = "Could not start any track — every entry was unavailable."
 class MusicPlay:
     # -- commands ---------------------------------------------------------
 
-    @commands.command(name="play")
+    @commands.command(
+        name="play",
+        extras={
+            "category": "Playback",
+            "examples": [
+                "!play https://youtu.be/dQw4w9WgXcQ",
+                "!play never gonna give you up",
+            ],
+        },
+    )
     async def play(self, ctx: commands.Context, *, url: str) -> None:
         """Enqueues a URL/search; starts playback if the bot is idle.
 
         Playlist URLs (``list=...`` or ``/playlist?...``) enqueue up to
         100 videos from the playlist.
 
-        Example: ``!play https://youtu.be/dQw4w9WgXcQ``
         """
         if not await self._ensure_voice(ctx):
             return
@@ -126,7 +134,13 @@ class MusicPlay:
             cards.insert(0, playlist_added(infos, first_position))
         return cards
 
-    @commands.command(name="playnext")
+    @commands.command(
+        name="playnext",
+        extras={
+            "category": "Playback",
+            "examples": ["!playnext never gonna give you up"],
+        },
+    )
     async def playnext(self, ctx: commands.Context, *, url: str) -> None:
         """Inserts a track at the front of the queue."""
         if not await self._ensure_voice(ctx):
@@ -172,7 +186,7 @@ class MusicPlay:
             return error("Voice connection interrupted; track remains queued.")
         return track_started(track) if track else error(_UNAVAILABLE)
 
-    @commands.command(name="stop")
+    @commands.command(name="stop", extras={"category": "Playback"})
     async def stop(self, ctx: commands.Context) -> None:
         """Stop playback and clear the queue; idle timeout leaves voice."""
         voice = ctx.voice_client
@@ -193,7 +207,7 @@ class MusicPlay:
         self._arm_idle(voice)
         await self._send(ctx, status("Stopped", "Voice will leave after inactivity."))
 
-    @commands.command(name="leave")
+    @commands.command(name="leave", extras={"category": "Voice & Settings"})
     async def leave(self, ctx: commands.Context) -> None:
         """Clear playback and leave voice immediately."""
         voice = ctx.voice_client

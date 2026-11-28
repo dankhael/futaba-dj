@@ -21,7 +21,7 @@ class MusicCommandExtras:
             return
         await target.send(message[:1999] + "…" if len(message) > 2000 else message)
 
-    @commands.command(name="join")
+    @commands.command(name="join", extras={"category": "Voice & Settings"})
     async def join(self, ctx: commands.Context) -> None:
         """Joins the voice channel of the command caller."""
         if ctx.author.voice is None:
@@ -39,7 +39,7 @@ class MusicCommandExtras:
             self._arm_idle(ctx.guild.voice_client)
         await self._send(ctx, f"Joined {channel}")
 
-    @commands.command(name="skip", aliases=["next"])
+    @commands.command(name="skip", aliases=["next"], extras={"category": "Playback"})
     async def skip(self, ctx: commands.Context) -> None:
         """Stops the current track; queue advances automatically."""
         voice = ctx.voice_client
@@ -70,8 +70,9 @@ class MusicCommandExtras:
         self._prefetch_next(ctx.guild.id, queue)
         await self._send(ctx, status("Skipped"))
 
-    @commands.command(name="pause")
+    @commands.command(name="pause", extras={"category": "Playback"})
     async def pause(self, ctx: commands.Context) -> None:
+        """Pause the current track."""
         voice = ctx.voice_client
         if voice is None or not voice.is_playing():
             await self._send(ctx, error("Nothing is playing."))
@@ -83,8 +84,9 @@ class MusicCommandExtras:
         self._arm_idle(voice)
         await self._send(ctx, "Paused.")
 
-    @commands.command(name="resume")
+    @commands.command(name="resume", extras={"category": "Playback"})
     async def resume(self, ctx: commands.Context) -> None:
+        """Resume a paused track."""
         voice = ctx.voice_client
         if voice is None or not voice.is_paused():
             await self._send(ctx, error("Nothing is paused."))
@@ -96,22 +98,30 @@ class MusicCommandExtras:
         self._cancel_idle(ctx.guild.id)
         await self._send(ctx, "Resumed.")
 
-    @commands.command(name="queue", aliases=["q"])
+    @commands.command(name="queue", aliases=["q"], extras={"category": "Queue"})
     async def show_queue(self, ctx: commands.Context, page: int = 1) -> None:
+        """Show the current track and upcoming queue entries."""
         queue = self._queue_for(ctx)
         await self._send(
             ctx, queue_page(queue.current, queue.upcoming(), page, queue.loop_mode)
         )
 
-    @commands.command(name="nowplaying", aliases=["np"])
+    @commands.command(
+        name="nowplaying", aliases=["np"], extras={"category": "Playback"}
+    )
     async def nowplaying(self, ctx: commands.Context) -> None:
+        """Show the currently playing track."""
         queue = self._queue_for(ctx)
         if queue.current is None:
             await self._send(ctx, error("Nothing is playing."))
             return
         await self._send(ctx, now_playing(queue.current, self._elapsed(ctx.guild.id)))
 
-    @commands.command(name="remove", aliases=["rm"])
+    @commands.command(
+        name="remove",
+        aliases=["rm"],
+        extras={"category": "Queue", "examples": ["!remove 2", "!remove last"]},
+    )
     async def remove(self, ctx: commands.Context, position: str) -> None:
         """Removes a track. Pass a 1-based position or ``last``."""
         queue = self._queue_for(ctx)
@@ -126,7 +136,7 @@ class MusicCommandExtras:
         self._prefetch_next(ctx.guild.id, queue)
         await self._send(ctx, status("Removed", removed.title))
 
-    @commands.command(name="clear")
+    @commands.command(name="clear", extras={"category": "Queue"})
     async def clear(self, ctx: commands.Context) -> None:
         """Clears pending tracks; current track keeps playing."""
         queue = self._queue_for(ctx)
@@ -134,14 +144,18 @@ class MusicCommandExtras:
         self._prefetch_next(ctx.guild.id, queue)
         await self._send(ctx, f"Cleared {cleared} track(s) from the queue.")
 
-    @commands.command(name="shuffle")
+    @commands.command(name="shuffle", extras={"category": "Queue"})
     async def shuffle(self, ctx: commands.Context) -> None:
+        """Shuffle the pending queue."""
         queue = self._queue_for(ctx)
         queue.shuffle()
         self._prefetch_next(ctx.guild.id, queue)
         await self._send(ctx, "Queue shuffled.")
 
-    @commands.command(name="loop")
+    @commands.command(
+        name="loop",
+        extras={"category": "Queue", "examples": ["!loop track", "!loop off"]},
+    )
     async def loop(self, ctx: commands.Context, mode: str = "toggle") -> None:
         """Sets loop mode. Modes: off, track, queue, toggle (cycles)."""
         queue = self._queue_for(ctx)
@@ -153,7 +167,11 @@ class MusicCommandExtras:
         self._prefetch_next(ctx.guild.id, queue)
         await self._send(ctx, status("Loop mode", queue.loop_mode.value))
 
-    @commands.command(name="volume", aliases=["vol"])
+    @commands.command(
+        name="volume",
+        aliases=["vol"],
+        extras={"category": "Voice & Settings", "examples": ["!volume 80"]},
+    )
     async def volume(self, ctx: commands.Context, level: int) -> None:
         """Sets playback volume in percent (0..200)."""
         if level < 0 or level > 200:
