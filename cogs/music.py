@@ -18,7 +18,8 @@ from cogs.music_voice import MusicVoiceEvents
 from services.guild_queue import GuildQueue, GuildQueueRegistry, LoopMode
 from services.loop_control import _break_track_loop_on_failure
 from services.playback_clock import PlaybackClock
-from services.track_embeds import error, now_playing
+from services.track_embeds import error as error_card
+from services.track_embeds import now_playing
 from services.track_source import TrackInfo, TrackSource
 
 _LOG_PLAYBACK = logging.getLogger("futaba.playback")
@@ -43,6 +44,7 @@ class Music(MusicPlay, MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands
         self._locks: dict[int, asyncio.Lock] = {}
         self._generations: dict[int, int] = {}
         self._loading: dict[int, GuildQueue] = {}
+        self._loading_tracks: dict[int, TrackInfo] = {}
         self._empty_voice_tasks: dict[int, asyncio.Task[None]] = {}
         self._voice_removal_tasks: dict[int, asyncio.Task[None]] = {}
         self._prefetch_queries: dict[int, str] = {}
@@ -70,7 +72,9 @@ class Music(MusicPlay, MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands
         if ctx.voice_client is not None:
             return True
         if ctx.author.voice is None:
-            await self._send(ctx, "You are not connected to a voice channel!")
+            await self._send(
+                ctx, error_card("You are not connected to a voice channel!")
+            )
             return False
         if ctx.voice_client is None:
             async with self._lock_for(ctx.guild.id):
@@ -87,21 +91,28 @@ class Music(MusicPlay, MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands
         """Remember the channel for later voice lifecycle notices."""
         if ctx.guild is not None:
             self._announce_channels[ctx.guild.id] = ctx.channel
+            self._cancel_idle(ctx.guild.id)
+
+    async def cog_after_invoke(self, ctx: commands.Context) -> None:
+        if ctx.voice_client is not None:
+            self._arm_idle(ctx.voice_client)
 
     async def cog_command_error(
         self, ctx: commands.Context, error: commands.CommandError
     ) -> None:
         if isinstance(error, commands.MissingRequiredArgument):
             await self._send(
-                ctx, f"Missing {error.param.name}; see !help {ctx.command}."
+                ctx, error_card(f"Missing {error.param.name}; see !help {ctx.command}.")
             )
         elif isinstance(error, commands.BadArgument):
-            await self._send(ctx, f"Invalid argument: {error}")
+            await self._send(ctx, error_card(f"Invalid argument: {error}"))
         elif isinstance(error, commands.NoPrivateMessage):
-            await self._send(ctx, str(error))
+            await self._send(ctx, error_card(str(error)))
         else:
             _LOG_PLAYBACK.error("music command failed", exc_info=error)
-            await self._send(ctx, "Music command failed; try again.")
+            await self._send(ctx, error_card("Music command failed; try again."))
+        if ctx.voice_client is not None:
+            self._arm_idle(ctx.voice_client)
 
     def _queue_for(self, ctx: commands.Context) -> GuildQueue:
         if ctx.guild is None:
@@ -121,7 +132,8 @@ class Music(MusicPlay, MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands
             return
         try:
             await self._send(
-                channel, error(f"Skipped {track.title} — could not stream it: {exc}")
+                channel,
+                error_card(f"Skipped {track.title} — could not stream it: {exc}"),
             )
         except Exception:
             _LOG_PLAYBACK.exception("failed to announce skipped track")
@@ -132,6 +144,7 @@ class Music(MusicPlay, MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands
         nxt = queue.advance()
         if nxt is None:
             return None
+        self._loading_tracks[voice_client.guild.id] = nxt
         audio = await self._source.build_audio(
             nxt.query, loop=self.bot.loop, volume=queue.volume
         )
@@ -310,6 +323,7 @@ class Music(MusicPlay, MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands
             guild_id = voice.guild.id
             if self._loading.get(guild_id) is queue:
                 self._loading.pop(guild_id, None)
+                self._loading_tracks.pop(guild_id, None)
             self._arm_idle(voice)
 
     async def _advance_after_finish(
@@ -338,7 +352,9 @@ class Music(MusicPlay, MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands
         if voice.is_playing() or voice.is_paused() or guild_id in self._loading:
             return False, None
         self._loading[guild_id] = queue
+        self._loading_tracks.pop(guild_id, None)
         self._cancel_idle(guild_id)
+        self._playback_clocks.pop(guild_id, None)
         failed = queue.current if err is not None else None
         if err is not None:
             queue.current = None

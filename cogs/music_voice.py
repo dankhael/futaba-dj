@@ -50,6 +50,7 @@ class MusicVoiceEvents:
     def _drop_voice_queue(self, guild_id: int) -> None:
         self._cancel_idle(guild_id)
         self._playback_clocks.pop(guild_id, None)
+        self._loading_tracks.pop(guild_id, None)
         self._generations[guild_id] = self._generations.get(guild_id, 0) + 1
         self._loading.pop(guild_id, None)
         self._cancel_prefetch(guild_id)

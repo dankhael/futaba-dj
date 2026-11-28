@@ -7,7 +7,7 @@ from dataclasses import replace
 import discord
 from discord.ext import commands
 
-from services.guild_queue import GuildQueue
+from services.guild_queue import GuildQueue, LoopMode
 from services.track_embeds import (
     added_track,
     error,
@@ -58,7 +58,7 @@ class MusicPlay:
             avatar = getattr(getattr(ctx.author, "display_avatar", None), "url", "")
             return [replace(info, requester_avatar_url=str(avatar)) for info in infos]
         except Exception as exc:
-            await self._send(ctx, f"Could not load track: {exc}")
+            await self._send(ctx, error(f"Could not load track: {exc}"))
             return None
 
     async def _enqueue_play(
@@ -89,11 +89,17 @@ class MusicPlay:
     ) -> discord.Embed:
         upcoming = queue.upcoming()
         position = next(i for i, item in enumerate(upcoming, 1) if item is track)
-        active = voice.is_playing() or voice.is_paused()
-        active = active or self._loading.get(voice.guild.id) is queue
-        current = queue.current if active else None
-        eta = wait_seconds(
-            current, self._elapsed(voice.guild.id), upcoming[: position - 1]
+        playing = voice.is_playing() or voice.is_paused()
+        loading = (
+            queue.current is not None
+            and self._loading_tracks.get(voice.guild.id) is queue.current
+        )
+        current = queue.current if playing or loading else None
+        elapsed = self._elapsed(voice.guild.id) if playing else 0
+        eta = (
+            None
+            if queue.loop_mode is LoopMode.TRACK and current is not None
+            else wait_seconds(current, elapsed, upcoming[: position - 1])
         )
         return added_track(track, position, position + int(current is not None), eta)
 
@@ -175,13 +181,14 @@ class MusicPlay:
         """Stop playback and clear the queue; idle timeout leaves voice."""
         voice = ctx.voice_client
         if voice is None:
-            await self._send(ctx, "I am not connected to a voice channel.")
+            await self._send(ctx, error("I am not connected to a voice channel."))
             return
         self._generations[ctx.guild.id] = self._generations.get(ctx.guild.id, 0) + 1
         self._cancel_prefetch(ctx.guild.id)
         self._cancel_idle(ctx.guild.id)
         self._playback_clocks.pop(ctx.guild.id, None)
         self._loading.pop(ctx.guild.id, None)
+        self._loading_tracks.pop(ctx.guild.id, None)
         queue = self._queues.for_guild(ctx.guild.id)
         queue.current = None
         queue.clear_pending()
@@ -189,3 +196,18 @@ class MusicPlay:
             voice.stop()
         self._arm_idle(voice)
         await self._send(ctx, status("Stopped", "Voice will leave after inactivity."))
+
+    @commands.command(name="leave")
+    async def leave(self, ctx: commands.Context) -> None:
+        """Clear playback and leave voice immediately."""
+        voice = ctx.voice_client
+        if voice is None:
+            await self._send(ctx, error("I am not connected to a voice channel."))
+            return
+        guild_id = ctx.guild.id
+        async with self._lock_for(guild_id):
+            self._cancel_empty_disconnect(guild_id)
+            self._cancel_voice_removal(guild_id)
+            self._drop_voice_queue(guild_id)
+            await voice.disconnect()
+        await self._send(ctx, status("Left voice"))

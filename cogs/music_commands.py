@@ -19,31 +19,13 @@ class MusicCommandExtras:
         if isinstance(message, discord.Embed):
             await target.send(embed=message)
             return
-        if message.startswith(
-            (
-                "Could not",
-                "Cannot",
-                "Invalid",
-                "Missing",
-                "Music command failed",
-                "Volume must",
-                "Nothing",
-                "You are not",
-                "I am not",
-                "Voice connection",
-                "Playback was stopped",
-                "unknown loop",
-            )
-        ):
-            await target.send(embed=error(message))
-            return
         await target.send(message[:1999] + "…" if len(message) > 2000 else message)
 
     @commands.command(name="join")
     async def join(self, ctx: commands.Context) -> None:
         """Joins the voice channel of the command caller."""
         if ctx.author.voice is None:
-            await self._send(ctx, "You are not connected to a voice channel!")
+            await self._send(ctx, error("You are not connected to a voice channel!"))
             return
         channel = ctx.author.voice.channel
         if ctx.voice_client is not None:
@@ -62,13 +44,13 @@ class MusicCommandExtras:
         """Stops the current track; queue advances automatically."""
         voice = ctx.voice_client
         if voice is None:
-            await self._send(ctx, "Nothing is playing.")
+            await self._send(ctx, error("Nothing is playing."))
             return
         if not (voice.is_playing() or voice.is_paused()):
             if ctx.guild.id in self._loading:
                 await self._skip_loading(ctx)
                 return
-            await self._send(ctx, "Nothing is playing.")
+            await self._send(ctx, error("Nothing is playing."))
             return
         # `stop()` triggers the `after=` callback, which advances the queue.
         # Suppress one-shot loop so skip actually moves on.
@@ -92,7 +74,7 @@ class MusicCommandExtras:
     async def pause(self, ctx: commands.Context) -> None:
         voice = ctx.voice_client
         if voice is None or not voice.is_playing():
-            await self._send(ctx, "Nothing is playing.")
+            await self._send(ctx, error("Nothing is playing."))
             return
         voice.pause()
         clock = self._playback_clocks.get(ctx.guild.id)
@@ -105,7 +87,7 @@ class MusicCommandExtras:
     async def resume(self, ctx: commands.Context) -> None:
         voice = ctx.voice_client
         if voice is None or not voice.is_paused():
-            await self._send(ctx, "Nothing is paused.")
+            await self._send(ctx, error("Nothing is paused."))
             return
         voice.resume()
         clock = self._playback_clocks.get(ctx.guild.id)
@@ -117,13 +99,15 @@ class MusicCommandExtras:
     @commands.command(name="queue", aliases=["q"])
     async def show_queue(self, ctx: commands.Context, page: int = 1) -> None:
         queue = self._queue_for(ctx)
-        await self._send(ctx, queue_page(queue.current, queue.upcoming(), page))
+        await self._send(
+            ctx, queue_page(queue.current, queue.upcoming(), page, queue.loop_mode)
+        )
 
     @commands.command(name="nowplaying", aliases=["np"])
     async def nowplaying(self, ctx: commands.Context) -> None:
         queue = self._queue_for(ctx)
         if queue.current is None:
-            await self._send(ctx, "Nothing is playing.")
+            await self._send(ctx, error("Nothing is playing."))
             return
         await self._send(ctx, now_playing(queue.current, self._elapsed(ctx.guild.id)))
 
@@ -137,7 +121,7 @@ class MusicCommandExtras:
             else:
                 removed = queue.remove_at(int(position))
         except (ValueError, IndexError) as exc:
-            await self._send(ctx, f"Cannot remove: {exc}")
+            await self._send(ctx, error(f"Cannot remove: {exc}"))
             return
         self._prefetch_next(ctx.guild.id, queue)
         await self._send(ctx, status("Removed", removed.title))
@@ -164,7 +148,7 @@ class MusicCommandExtras:
         try:
             queue.loop_mode = _resolve_loop_mode(queue.loop_mode, mode)
         except ValueError as exc:
-            await self._send(ctx, str(exc))
+            await self._send(ctx, error(str(exc)))
             return
         self._prefetch_next(ctx.guild.id, queue)
         await self._send(ctx, status("Loop mode", queue.loop_mode.value))
@@ -173,7 +157,7 @@ class MusicCommandExtras:
     async def volume(self, ctx: commands.Context, level: int) -> None:
         """Sets playback volume in percent (0..200)."""
         if level < 0 or level > 200:
-            await self._send(ctx, f"Volume must be 0..200; got {level}")
+            await self._send(ctx, error(f"Volume must be 0..200; got {level}"))
             return
         queue = self._queue_for(ctx)
         queue.set_volume(level / 100)

@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import discord
 
+from services.guild_queue import LoopMode
 from services.track_types import TrackInfo
 
 MUSIC_COLOR = discord.Color.blurple()
@@ -109,7 +110,10 @@ def playlist_added(tracks: Sequence[TrackInfo], first_position: int) -> discord.
 
 
 def queue_page(
-    current: TrackInfo | None, upcoming: Sequence[TrackInfo], page: int = 1
+    current: TrackInfo | None,
+    upcoming: Sequence[TrackInfo],
+    page: int = 1,
+    loop_mode: LoopMode = LoopMode.OFF,
 ) -> discord.Embed:
     """Show one queue page; e.g. ``queue_page(current, upcoming, 2)``."""
     pages = max(1, (len(upcoming) + 19) // 20)
@@ -124,6 +128,7 @@ def queue_page(
     if current is not None:
         embed.add_field(name="Now playing", value=current.title[:100], inline=False)
     embed.add_field(name="Upcoming duration", value=total_duration(upcoming))
+    embed.add_field(name="Loop", value=loop_mode.value)
     embed.set_footer(text=f"Page {page}/{pages} · {len(upcoming)} upcoming")
     return embed
 

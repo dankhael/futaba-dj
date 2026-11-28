@@ -218,3 +218,25 @@ def test_stop_starts_idle_timer_and_disconnects_at_timeout() -> None:
         assert channel.messages == ["Leaving voice after inactivity."]
 
     asyncio.run(scenario())
+
+
+def test_non_playback_command_rearms_idle_timer() -> None:
+    async def scenario() -> None:
+        sleep, voice, channel = FakeSleep(), FakeVoice(), FakeChannel()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            FakeSource(),
+            GuildQueueRegistry(),
+            idle_sleep=sleep,
+        )
+        ctx = FakeContext(voice, channel)
+        cog._arm_idle(voice)
+        old_timer = cog._idle_tasks[1]
+        await cog.cog_before_invoke(ctx)
+        await asyncio.sleep(0)
+        assert old_timer.cancelled()
+        await cog.cog_after_invoke(ctx)
+        assert cog._idle_tasks[1] is not old_timer
+        cog.cog_unload()
+
+    asyncio.run(scenario())
