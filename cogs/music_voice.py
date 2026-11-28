@@ -44,6 +44,7 @@ class MusicVoiceEvents:
             self._resume_pending(member.guild)
 
     def _drop_voice_queue(self, guild_id: int) -> None:
+        self._cancel_idle(guild_id)
         self._generations[guild_id] = self._generations.get(guild_id, 0) + 1
         self._loading.pop(guild_id, None)
         self._cancel_prefetch(guild_id)
@@ -138,6 +139,7 @@ class MusicVoiceEvents:
             except Exception:
                 _LOG_PLAYBACK.exception("failed to announce empty voice channel")
         self._cancel_voice_removal(guild_id)
+        self._cancel_idle(guild_id)
         self._generations[guild_id] = self._generations.get(guild_id, 0) + 1
         self._loading.pop(guild_id, None)
         self._cancel_prefetch(guild_id)

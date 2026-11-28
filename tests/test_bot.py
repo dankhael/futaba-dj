@@ -13,6 +13,18 @@ import bot as bot_module
 from bot import JsonFormatter, _build_bot
 
 
+@pytest.mark.parametrize("raw", ["0", "-1", "nan", "inf", "bad"])
+def test_idle_timeout_rejects_invalid_env(monkeypatch, raw: str) -> None:
+    monkeypatch.setenv("IDLE_DISCONNECT_SECONDS", raw)
+    with pytest.raises(ValueError, match="IDLE_DISCONNECT_SECONDS"):
+        bot_module._read_idle_disconnect_seconds()
+
+
+def test_idle_timeout_defaults_to_fifteen_minutes(monkeypatch) -> None:
+    monkeypatch.delenv("IDLE_DISCONNECT_SECONDS", raising=False)
+    assert bot_module._read_idle_disconnect_seconds() == 900
+
+
 def test_json_formatter_emits_structured_record() -> None:
     record = logging.LogRecord(
         "futaba.test", logging.WARNING, __file__, 1, "failed %s", ("x",), None

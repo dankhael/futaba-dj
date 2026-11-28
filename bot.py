@@ -46,6 +46,18 @@ def _read_token() -> str:
     return token
 
 
+def _read_idle_disconnect_seconds() -> float:
+    """Read idle timeout; e.g. IDLE_DISCONNECT_SECONDS=900."""
+    raw = os.environ.get("IDLE_DISCONNECT_SECONDS", "900")
+    try:
+        seconds = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"IDLE_DISCONNECT_SECONDS={raw!r}; expected > 0") from exc
+    if not 0 < seconds < float("inf"):
+        raise ValueError(f"IDLE_DISCONNECT_SECONDS={raw!r}; expected > 0")
+    return seconds
+
+
 def _build_bot() -> commands.Bot:
     """Create a bot whose replies cannot ping from untrusted titles."""
     return commands.Bot(

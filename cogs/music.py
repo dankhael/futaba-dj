@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+from collections.abc import Awaitable, Callable
 
 import discord
 from discord.ext import commands
 
 from cogs.music_commands import MusicCommandExtras
+from cogs.music_idle import MusicIdle
 from cogs.music_voice import MusicVoiceEvents
 from services.guild_queue import GuildQueue, GuildQueueRegistry, LoopMode
 from services.loop_control import _break_track_loop_on_failure
@@ -19,12 +21,14 @@ _LOG_PLAYBACK = logging.getLogger("futaba.playback")
 _UNAVAILABLE = "Could not start any track — every entry was unavailable."
 
 
-class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
+class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
     def __init__(
         self,
         bot: commands.Bot,
         source: TrackSource,
         queues: GuildQueueRegistry,
+        idle_disconnect_seconds: float = 900,
+        idle_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.bot = bot
         self._source = source
@@ -38,11 +42,16 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         self._empty_voice_tasks: dict[int, asyncio.Task[None]] = {}
         self._voice_removal_tasks: dict[int, asyncio.Task[None]] = {}
         self._prefetch_queries: dict[int, str] = {}
+        self._idle_disconnect_seconds = idle_disconnect_seconds
+        self._idle_sleep = idle_sleep
+        self._idle_tasks: dict[int, asyncio.Task[None]] = {}
 
     def _lock_for(self, guild_id: int) -> asyncio.Lock:
         return self._locks.setdefault(guild_id, asyncio.Lock())
 
     def cog_unload(self) -> None:
+        for guild_id in list(self._idle_tasks):
+            self._cancel_idle(guild_id)
         for task in self._empty_voice_tasks.values():
             task.cancel()
         for task in self._voice_removal_tasks.values():
@@ -145,6 +154,7 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         queue: GuildQueue,
         audio: discord.AudioSource,
     ) -> None:
+        self._cancel_idle(voice.guild.id)
         try:
             voice.play(
                 audio,
@@ -284,6 +294,7 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
             guild_id = voice.guild.id
             if self._loading.get(guild_id) is queue:
                 self._loading.pop(guild_id, None)
+            self._arm_idle(voice)
 
     async def _advance_after_finish(
         self,
@@ -311,6 +322,7 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         if voice.is_playing() or voice.is_paused() or guild_id in self._loading:
             return False, None
         self._loading[guild_id] = queue
+        self._cancel_idle(guild_id)
         failed = queue.current if err is not None else None
         if err is not None:
             queue.current = None
@@ -392,6 +404,7 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
                 queue.enqueue(info)
             if idle and guild_id not in self._loading:
                 self._loading[guild_id] = queue
+                self._cancel_idle(guild_id)
             else:
                 self._prefetch_next(guild_id, queue)
                 return self._queued_response(infos, first_position)
@@ -449,6 +462,7 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
                 self._prefetch_next(guild_id, queue)
                 return f"Up next: **{info.title}**"
             self._loading[guild_id] = queue
+            self._cancel_idle(guild_id)
         generation = self._generations.get(guild_id, 0)
         track = await self._run_start(voice, queue)
         return self._playnext_response(voice, queue, generation, track)
@@ -481,6 +495,7 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         self._cancel_empty_disconnect(ctx.guild.id)
         self._cancel_voice_removal(ctx.guild.id)
         self._cancel_prefetch(ctx.guild.id)
+        self._cancel_idle(ctx.guild.id)
         self._loading.pop(ctx.guild.id, None)
         queue = self._queues.for_guild(ctx.guild.id)
         queue.current = None
@@ -491,4 +506,13 @@ class Music(MusicVoiceEvents, MusicCommandExtras, commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    await bot.add_cog(Music(bot, TrackSource.with_defaults(), GuildQueueRegistry()))
+    from bot import _read_idle_disconnect_seconds
+
+    await bot.add_cog(
+        Music(
+            bot,
+            TrackSource.with_defaults(),
+            GuildQueueRegistry(),
+            idle_disconnect_seconds=_read_idle_disconnect_seconds(),
+        )
+    )

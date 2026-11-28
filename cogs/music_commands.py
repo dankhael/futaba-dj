@@ -32,6 +32,8 @@ class MusicCommandExtras:
             await ctx.voice_client.move_to(channel)
         else:
             await channel.connect()
+        if ctx.guild.voice_client is not None:
+            self._arm_idle(ctx.guild.voice_client)
         await self._send(ctx, f"Joined {channel}")
 
     @commands.command(name="skip", aliases=["next"])
@@ -71,6 +73,7 @@ class MusicCommandExtras:
             await self._send(ctx, "Nothing is playing.")
             return
         voice.pause()
+        self._arm_idle(voice)
         await self._send(ctx, "Paused.")
 
     @commands.command(name="resume")
@@ -80,6 +83,7 @@ class MusicCommandExtras:
             await self._send(ctx, "Nothing is paused.")
             return
         voice.resume()
+        self._cancel_idle(ctx.guild.id)
         await self._send(ctx, "Resumed.")
 
     @commands.command(name="queue", aliases=["q"])
