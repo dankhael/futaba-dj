@@ -19,7 +19,7 @@ from services.guild_queue import GuildQueue, GuildQueueRegistry, LoopMode
 from services.loop_control import _break_track_loop_on_failure
 from services.playback_clock import PlaybackClock
 from services.track_embeds import error as error_card
-from services.track_embeds import now_playing
+from services.track_embeds import track_started
 from services.track_source import TrackInfo, TrackSource
 
 _LOG_PLAYBACK = logging.getLogger("futaba.playback")
@@ -374,7 +374,7 @@ class Music(MusicPlay, MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands
             started = await self._run_start(voice, queue)
             channel = self._announce_channels.get(guild_id)
             if started is not None and channel is not None:
-                await self._send(channel, now_playing(started, self._elapsed(guild_id)))
+                await self._send(channel, track_started(started))
         elif self._loading.get(guild_id) is queue:
             self._loading.pop(guild_id, None)
 

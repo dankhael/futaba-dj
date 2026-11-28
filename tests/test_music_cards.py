@@ -105,6 +105,25 @@ def test_playnext_precedes_pending_and_queue_has_page() -> None:
     asyncio.run(scenario())
 
 
+def test_playnext_starts_with_duration_card() -> None:
+    async def scenario() -> None:
+        voice, source = FakeVoice(), FakeTimedSource()
+        source.release.set()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            source,
+            GuildQueueRegistry(),
+        )
+        ctx = FakeContext(voice)
+        await Music.playnext.callback(cog, ctx, url="urgent")
+        assert ctx.messages[-1].title == "Now Playing"
+        assert [(field.name, field.value) for field in ctx.messages[-1].fields] == [
+            ("Duration", "2:00")
+        ]
+
+    asyncio.run(scenario())
+
+
 def test_pause_freezes_now_playing_progress_until_resume() -> None:
     async def scenario() -> None:
         voice, source, clock = FakePausableVoice(), FakeTimedSource(), FakeTime()
@@ -117,6 +136,9 @@ def test_pause_freezes_now_playing_progress_until_resume() -> None:
         )
         ctx = FakeContext(voice)
         await Music.play.callback(cog, ctx, url="song")
+        assert [(field.name, field.value) for field in ctx.messages[-1].fields] == [
+            ("Duration", "2:00")
+        ]
         clock.now = 130
         await Music.pause.callback(cog, ctx)
         clock.now = 180
@@ -148,6 +170,9 @@ def test_auto_advance_announces_now_playing_card() -> None:
         assert isinstance(card, discord.Embed)
         assert card.title == "Now Playing"
         assert "second" in card.description
+        assert [(field.name, field.value) for field in card.fields] == [
+            ("Duration", "2:00")
+        ]
 
     asyncio.run(scenario())
 

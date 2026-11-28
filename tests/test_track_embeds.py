@@ -13,6 +13,7 @@ from services.track_embeds import (
     queue_page,
     status,
     total_duration,
+    track_started,
     wait_seconds,
 )
 from services.track_types import TrackInfo
@@ -54,8 +55,18 @@ def test_added_track_has_positions_link_eta_and_requester() -> None:
 
 def test_now_playing_progress_and_live() -> None:
     card = now_playing(track("song", 120), 60)
+    assert card.fields[0].name == "Progress"
     assert "1:00 / 2:00" in card.fields[0].value
     assert "LIVE" in now_playing(track("live", 0), 60).fields[0].value
+
+
+def test_track_started_shows_duration_without_progress() -> None:
+    card = track_started(track("song", 125))
+    assert card.title == "Now Playing"
+    assert [(field.name, field.value) for field in card.fields] == [
+        ("Duration", "2:05")
+    ]
+    assert track_started(track("live", 0)).fields[0].value == "unknown"
 
 
 def test_playlist_and_queue_pages_show_totals() -> None:

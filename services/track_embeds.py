@@ -98,6 +98,16 @@ def now_playing(track: TrackInfo, elapsed: int) -> discord.Embed:
     return embed
 
 
+def track_started(track: TrackInfo) -> discord.Embed:
+    """Build a track-start card; e.g. ``track_started(track)``."""
+    embed = _track_embed("Now Playing", track)
+    duration = (
+        format_duration(track.duration_seconds) if track.duration_seconds else "unknown"
+    )
+    embed.add_field(name="Duration", value=duration)
+    return embed
+
+
 def playlist_added(tracks: Sequence[TrackInfo], first_position: int) -> discord.Embed:
     """Summarize a queued playlist; e.g. ``playlist_added(tracks, 3)``."""
     embed = discord.Embed(title="Playlist Added", color=MUSIC_COLOR)

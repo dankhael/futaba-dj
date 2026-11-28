@@ -11,9 +11,9 @@ from services.guild_queue import GuildQueue, LoopMode
 from services.track_embeds import (
     added_track,
     error,
-    now_playing,
     playlist_added,
     status,
+    track_started,
     wait_seconds,
 )
 from services.track_types import TrackInfo
@@ -121,7 +121,7 @@ class MusicPlay:
             if not voice.is_connected() and queue.pending:
                 return [error("Voice connection interrupted; track remains queued.")]
             return [error(_UNAVAILABLE)]
-        cards = [now_playing(track, self._elapsed(voice.guild.id))]
+        cards = [track_started(track)]
         if len(infos) > 1:
             cards.insert(0, playlist_added(infos, first_position))
         return cards
@@ -170,11 +170,7 @@ class MusicPlay:
             return error("Playback was stopped.")
         if track is None and not voice.is_connected() and queue.pending:
             return error("Voice connection interrupted; track remains queued.")
-        return (
-            now_playing(track, self._elapsed(guild_id))
-            if track
-            else error(_UNAVAILABLE)
-        )
+        return track_started(track) if track else error(_UNAVAILABLE)
 
     @commands.command(name="stop")
     async def stop(self, ctx: commands.Context) -> None:
