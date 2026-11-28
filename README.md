@@ -72,6 +72,14 @@ To refresh only those two package versions, run `scripts/refresh-ytdlp.sh`.
 It rebuilds without cache, runs a YouTube extraction smoke test in the new
 image, then replaces the bot only if the test succeeds. A weekly cron entry
 can call it from this directory; review the logs before relying on it.
+The script keeps the prior image as `futaba_dj:previous` and removes only
+dangling images labeled for this project. To roll back after a refresh:
+
+```bash
+docker tag futaba_dj:previous futaba_dj:stable
+docker compose up -d --no-build --force-recreate bot
+```
+
 The script is provided but no cron job is installed.
 It requires the latest PyPI yt-dlp version during build, so incompatible
 fixed dependencies fail the build instead of silently installing an older

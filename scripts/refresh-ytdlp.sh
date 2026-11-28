@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
 # Require the current PyPI release so pip cannot silently fall back to an
 # older yt-dlp when a pinned transitive dependency becomes incompatible.
@@ -20,5 +21,9 @@ docker compose -f docker-compose.yml -f "$override_file" run --rm bot sh -ec '
     --extractor-args "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416" \
     "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 '
+if docker image inspect futaba_dj:stable >/dev/null 2>&1; then
+  docker tag futaba_dj:stable futaba_dj:previous
+fi
 docker tag "$candidate_image" futaba_dj:stable
 docker compose up -d --no-build --force-recreate bot
+docker image prune -f --filter "label=org.futaba_dj.image=bot"
