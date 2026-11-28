@@ -1,6 +1,7 @@
 services:
   bot:
     build: .
+    image: futaba_dj:stable
     init: true
     container_name: futaba_dj
     restart: unless-stopped

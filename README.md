@@ -19,6 +19,7 @@ playlist entries, or the playlist is unavailable, only that video is queued.
 | `!pause` | | Pauses playback. |
 | `!resume` | | Resumes a paused track. |
 | `!stop` | | Stops playback and clears the queue; voice leaves after the idle timeout. |
+| `!leave` | | Clears playback and leaves voice immediately. |
 | `!queue [page]` | `!q` | Shows the current track and 20 upcoming entries per page. |
 | `!nowplaying` | `!np` | Shows the currently-playing track. |
 | `!remove <n\|last>` | `!rm` | Removes a queued track by 1-based position, or `last`. |
@@ -30,7 +31,7 @@ playlist entries, or the playlist is unavailable, only that video is queued.
 The bot leaves voice after 15 minutes without playback. Paused time counts
 as idle time because the bot occupies voice without producing audio; resuming
 cancels the timer. Set `IDLE_DISCONNECT_SECONDS` to a positive number to change
-the timeout. `!stop` starts the same timer.
+the timeout. `!stop` starts the same timer; `!leave` disconnects immediately.
 
 Music replies use embeds. Added Track shows the track link, duration, queue
 position and estimated start time; live tracks or unknown durations show
@@ -75,6 +76,11 @@ The script is provided but no cron job is installed.
 It requires the latest PyPI yt-dlp version during build, so incompatible
 fixed dependencies fail the build instead of silently installing an older
 yt-dlp. Update the affected pin in `requirements.lock` and retry in that case.
+The smoke test uses a temporary copy of `cookie-data/cookies.txt` and the
+bgutil PO Token provider, so that cookie file must exist on the VPS.
+Ordinary `docker compose build bot` uses the cache and does not refresh
+yt-dlp. To update yt-dlp, use the script; a manual `--no-cache` build without
+`YTDLP_VERSION` can silently resolve an older compatible yt-dlp.
 
 Example weekly crontab entry (replace the repo path; install manually after
 reviewing the smoke test on the host):
