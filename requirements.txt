@@ -1,4 +1,8 @@
 discord.py[voice]>=2.5.0
+# discord.py 2.7.1 drives DAVE (voice E2EE) transitions itself; davey 0.2.0
+# moved key switching into prepare/execute_transition, which 2.7.1 never calls,
+# so the bot "speaks" but listeners hear silence. Lift once discord.py adopts it.
+davey>=0.1.0,<0.2
 yt-dlp[default]  # [default] pulls yt-dlp-ejs, the YouTube challenge solver
 # yt-dlp plugin that fetches GVS PO Tokens from the bgutil server; keep the
 # version equal to the image tag in docker-compose.yml.
