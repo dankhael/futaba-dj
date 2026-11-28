@@ -52,6 +52,8 @@ def test_bot_disables_all_mentions() -> None:
 
 
 def test_main_closes_bot_when_start_fails(monkeypatch) -> None:
+    monkeypatch.delenv("IDLE_DISCONNECT_SECONDS", raising=False)
+
     class FakeBot:
         closed = False
 
@@ -65,7 +67,7 @@ def test_main_closes_bot_when_start_fails(monkeypatch) -> None:
             return callback
 
         async def load_extension(self, _name: str) -> None:
-            pass
+            assert self.idle_disconnect_seconds == 900
 
         async def start(self, _token: str) -> None:
             raise RuntimeError("login failed")

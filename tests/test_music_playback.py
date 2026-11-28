@@ -13,6 +13,7 @@ from discord.ext import commands
 
 from cogs.music import Music
 from services.guild_queue import GuildQueueRegistry, LoopMode
+from services.track_embeds import playlist_added
 from services.track_source import TrackInfo
 
 
@@ -55,6 +56,9 @@ class FakeVoice:
         self.started.append(audio)
         self.after = after
 
+    def stop(self) -> None:
+        self.started.clear()
+
     async def disconnect(self) -> None:
         self.connected = False
         self.guild.voice_client = None
@@ -69,16 +73,26 @@ class FakeContext:
         self.voice_client = voice
         self.channel = self
         self.author = SimpleNamespace(voice=SimpleNamespace(channel=voice.channel))
-        self.messages: list[str] = []
+        self.messages: list[str | discord.Embed] = []
         self.fail_skip = False
 
     def typing(self) -> FakeTyping:
         return FakeTyping()
 
-    async def send(self, message: str) -> None:
-        if self.fail_skip and message.startswith("Skipped"):
+    async def send(
+        self, message: str | None = None, *, embed: discord.Embed | None = None
+    ) -> None:
+        value = embed if embed is not None else message
+        if self.fail_skip and isinstance(value, str) and value.startswith("Skipped"):
             raise RuntimeError("cannot send")
-        self.messages.append(message)
+        if (
+            self.fail_skip
+            and isinstance(value, discord.Embed)
+            and (value.description or "").startswith("Skipped")
+        ):
+            raise RuntimeError("cannot send")
+        assert value is not None
+        self.messages.append(value)
 
 
 class FakeSource:
@@ -187,8 +201,13 @@ def test_stop_during_loading_cancels_start_and_clears_queue() -> None:
         source.release.set()
         await asyncio.gather(playing, stopping)
         assert voice.started == []
-        assert not voice.connected
-        assert "Playback was stopped." in ctx.messages
+        assert voice.connected
+        assert 1 in cog._idle_tasks
+        assert any(
+            isinstance(message, discord.Embed)
+            and message.description == "Playback was stopped."
+            for message in ctx.messages
+        )
         assert cog._queues.for_guild(1).current is None
         assert not cog._queues.for_guild(1).pending
 
@@ -221,7 +240,8 @@ def test_stop_during_retry_cancels_later_track() -> None:
         source.release.set()
         await playing
         assert voice.started == []
-        assert not voice.connected
+        assert voice.connected
+        assert 1 in cog._idle_tasks
         assert not cog._queues.for_guild(1).pending
 
     asyncio.run(scenario())
@@ -265,7 +285,10 @@ def test_failed_skip_announcement_does_not_block_next_track() -> None:
         queue.enqueue(track("good"))
         await Music.playnext.callback(cog, ctx, url="bad")
         assert voice.started == ["good"]
-        assert not any(message.startswith("Up next") for message in ctx.messages)
+        assert not any(
+            isinstance(message, discord.Embed) and message.title == "Added Track"
+            for message in ctx.messages
+        )
 
     asyncio.run(scenario())
 
@@ -300,7 +323,14 @@ def test_long_volume_error_stays_within_discord_limit() -> None:
         cog._announce_channels[1] = ctx
         await cog._announce_skip(1, track("x" * 2100), RuntimeError("bad"))
 
-        assert all(len(message) <= 2000 for message in ctx.messages)
+        assert all(
+            (
+                len(message.description or "") <= 2000
+                if isinstance(message, discord.Embed)
+                else len(message) <= 2000
+            )
+            for message in ctx.messages
+        )
 
     asyncio.run(scenario())
 
@@ -343,9 +373,9 @@ def test_queue_edits_replace_or_cancel_prefetch() -> None:
 
 
 def test_playlist_limit_is_disclosed() -> None:
-    message = Music._queued_response([track("item")] * 100, 1)
+    message = playlist_added([track("item")] * 100, 1)
 
-    assert "first 100 playlist entries" in message
+    assert "first 100 playlist entries" in message.description
 
 
 def test_cog_registers_inherited_commands() -> None:
@@ -393,7 +423,12 @@ def test_nowplaying_shows_duration_and_requester() -> None:
 
         await Music.nowplaying.callback(cog, ctx)
 
-        assert ctx.messages == ["Now playing: **Song** (2:05) — requested by alice"]
+        card = ctx.messages[0]
+        assert isinstance(card, discord.Embed)
+        assert card.title == "Now Playing"
+        assert "Song" in (card.description or "")
+        assert "2:05" in card.fields[0].value
+        assert card.footer.text == "Requested by alice"
 
     asyncio.run(scenario())
 
@@ -598,8 +633,10 @@ def test_voice_loss_reports_queued_track_instead_of_unavailable(monkeypatch) -> 
         await asyncio.wait_for(playing, 1)
 
         assert [item.title for item in cog._queues.for_guild(1).pending] == ["A"]
-        assert "voice" in ctx.messages[-1].lower()
-        assert "unavailable" not in ctx.messages[-1]
+        card = ctx.messages[-1]
+        assert isinstance(card, discord.Embed)
+        assert "voice" in (card.description or "").lower()
+        assert "unavailable" not in (card.description or "").lower()
 
     asyncio.run(scenario())
 
@@ -618,7 +655,9 @@ def test_skip_during_loading_starts_next_track() -> None:
         cog._queues.for_guild(1).enqueue(track("B"))
 
         await Music.skip.callback(cog, ctx)
-        assert ctx.messages[-1] == "Skipped."
+        card = ctx.messages[-1]
+        assert isinstance(card, discord.Embed)
+        assert card.title == "Skipped"
         source.release.set()
         await asyncio.wait_for(playing, 1)
         assert voice.started == ["B"]
@@ -812,9 +851,10 @@ def test_usage_errors_get_explanatory_replies() -> None:
             ctx, commands.BadArgument("volume must be a number")
         )
 
-        assert ctx.messages == [
+        assert [message.description for message in ctx.messages] == [
             "Missing url; see !help play.",
             "Invalid argument: volume must be a number",
         ]
+        assert all(message.color == discord.Color.red() for message in ctx.messages)
 
     asyncio.run(scenario())

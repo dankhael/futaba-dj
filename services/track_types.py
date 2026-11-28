@@ -15,6 +15,7 @@ class TrackInfo:
     duration_seconds: int
     webpage_url: str
     requested_by: str
+    requester_avatar_url: str = ""
 
 
 class YtdlInfo(TypedDict, total=False):

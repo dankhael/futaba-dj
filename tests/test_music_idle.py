@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import discord
 import pytest
 
 from cogs.music import Music
@@ -31,6 +32,13 @@ class FakeVoice:
     def is_playing(self) -> bool:
         return self.playing
 
+    def is_connected(self) -> bool:
+        return not self.disconnected
+
+    def stop(self) -> None:
+        self.playing = False
+        self.paused = False
+
     def is_paused(self) -> bool:
         return self.paused
 
@@ -45,6 +53,17 @@ class FakeChannel:
 
     async def send(self, message: str) -> None:
         self.messages.append(message)
+
+
+class FakeContext:
+    def __init__(self, voice: FakeVoice, channel: FakeChannel) -> None:
+        self.guild = voice.guild
+        self.channel = channel
+        self.voice_client = voice
+        self.cards: list[discord.Embed] = []
+
+    async def send(self, *, embed: discord.Embed) -> None:
+        self.cards.append(embed)
 
 
 class FakeSource:
@@ -121,6 +140,26 @@ def test_loading_and_voice_replacement_prevent_idle_disconnect() -> None:
     asyncio.run(scenario())
 
 
+def test_transient_voice_disconnect_does_not_trigger_idle_cleanup() -> None:
+    async def scenario() -> None:
+        sleep, voice = FakeSleep(), FakeVoice()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            FakeSource(),
+            GuildQueueRegistry(),
+            idle_sleep=sleep,
+        )
+        old_queue = cog._queues.for_guild(1)
+        cog._arm_idle(voice)
+        voice.disconnected = True
+        sleep.release.set()
+        await asyncio.wait_for(cog._idle_tasks[1], 1)
+        assert cog._queues.for_guild(1) is old_queue
+        assert voice.guild.voice_client is voice
+
+    asyncio.run(scenario())
+
+
 def test_cog_unload_cancels_idle_timer() -> None:
     async def scenario() -> None:
         sleep, voice = FakeSleep(), FakeVoice()
@@ -135,5 +174,47 @@ def test_cog_unload_cancels_idle_timer() -> None:
         cog.cog_unload()
         await asyncio.sleep(0)
         assert task.cancelled()
+
+    asyncio.run(scenario())
+
+
+def test_command_channel_is_used_for_idle_notice() -> None:
+    async def scenario() -> None:
+        sleep, voice, channel = FakeSleep(), FakeVoice(), FakeChannel()
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            FakeSource(),
+            GuildQueueRegistry(),
+            idle_sleep=sleep,
+        )
+        await cog.cog_before_invoke(FakeContext(voice, channel))
+        cog._arm_idle(voice)
+        sleep.release.set()
+        await asyncio.wait_for(cog._idle_tasks[1], 1)
+        assert channel.messages == ["Leaving voice after inactivity."]
+
+    asyncio.run(scenario())
+
+
+def test_stop_starts_idle_timer_and_disconnects_at_timeout() -> None:
+    async def scenario() -> None:
+        sleep, voice, channel = FakeSleep(), FakeVoice(), FakeChannel()
+        voice.playing = True
+        cog = Music(
+            SimpleNamespace(loop=asyncio.get_running_loop()),
+            FakeSource(),
+            GuildQueueRegistry(),
+            idle_sleep=sleep,
+        )
+        ctx = FakeContext(voice, channel)
+        await cog.cog_before_invoke(ctx)
+        await Music.stop.callback(cog, ctx)
+        assert not voice.disconnected
+        assert ctx.cards[0].title == "Stopped"
+        assert 1 in cog._idle_tasks
+        sleep.release.set()
+        await asyncio.wait_for(cog._idle_tasks[1], 1)
+        assert voice.disconnected
+        assert channel.messages == ["Leaving voice after inactivity."]
 
     asyncio.run(scenario())

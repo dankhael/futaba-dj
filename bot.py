@@ -89,6 +89,7 @@ async def _main() -> None:
     async with _build_bot() as bot:
         loop = asyncio.get_running_loop()
         has_signal_handler = _install_shutdown_handler(bot, loop)
+        bot.idle_disconnect_seconds = _read_idle_disconnect_seconds()
 
         @bot.event
         async def on_ready() -> None:

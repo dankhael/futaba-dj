@@ -38,13 +38,18 @@ class MusicVoiceEvents:
             if member.guild.voice_client is None:
                 self._drop_voice_queue(guild_id)
             else:
+                self._cancel_idle(guild_id)
                 self._watch_voice_removal(member.guild)
         elif after.channel is not None:
             self._cancel_voice_removal(guild_id)
+            self._cancel_idle(guild_id)
             self._resume_pending(member.guild)
+            if member.guild.voice_client is not None:
+                self._arm_idle(member.guild.voice_client)
 
     def _drop_voice_queue(self, guild_id: int) -> None:
         self._cancel_idle(guild_id)
+        self._playback_clocks.pop(guild_id, None)
         self._generations[guild_id] = self._generations.get(guild_id, 0) + 1
         self._loading.pop(guild_id, None)
         self._cancel_prefetch(guild_id)
@@ -140,6 +145,7 @@ class MusicVoiceEvents:
                 _LOG_PLAYBACK.exception("failed to announce empty voice channel")
         self._cancel_voice_removal(guild_id)
         self._cancel_idle(guild_id)
+        self._playback_clocks.pop(guild_id, None)
         self._generations[guild_id] = self._generations.get(guild_id, 0) + 1
         self._loading.pop(guild_id, None)
         self._cancel_prefetch(guild_id)

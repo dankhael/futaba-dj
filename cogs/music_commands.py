@@ -7,16 +7,37 @@ from discord.ext import commands
 
 from services.guild_queue import LoopMode
 from services.loop_control import _resolve_loop_mode
+from services.track_embeds import error, now_playing, queue_page, status
 
 
 class MusicCommandExtras:
     @staticmethod
     async def _send(
-        target: commands.Context | discord.abc.Messageable, message: str
+        target: commands.Context | discord.abc.Messageable,
+        message: str | discord.Embed,
     ) -> None:
-        if len(message) > 2000:
-            message = message[:1999] + "…"
-        await target.send(message)
+        if isinstance(message, discord.Embed):
+            await target.send(embed=message)
+            return
+        if message.startswith(
+            (
+                "Could not",
+                "Cannot",
+                "Invalid",
+                "Missing",
+                "Music command failed",
+                "Volume must",
+                "Nothing",
+                "You are not",
+                "I am not",
+                "Voice connection",
+                "Playback was stopped",
+                "unknown loop",
+            )
+        ):
+            await target.send(embed=error(message))
+            return
+        await target.send(message[:1999] + "…" if len(message) > 2000 else message)
 
     @commands.command(name="join")
     async def join(self, ctx: commands.Context) -> None:
@@ -52,10 +73,11 @@ class MusicCommandExtras:
         # `stop()` triggers the `after=` callback, which advances the queue.
         # Suppress one-shot loop so skip actually moves on.
         queue = self._queue_for(ctx)
+        skipped = queue.current
         if queue.loop_mode is LoopMode.TRACK:
             queue.current = None
         voice.stop()
-        await self._send(ctx, "Skipped.")
+        await self._send(ctx, status("Skipped", skipped.title if skipped else ""))
 
     async def _skip_loading(self, ctx: commands.Context) -> None:
         queue = self._queue_for(ctx)
@@ -64,7 +86,7 @@ class MusicCommandExtras:
         elif queue.pending:
             queue.pending.popleft()
         self._prefetch_next(ctx.guild.id, queue)
-        await self._send(ctx, "Skipped.")
+        await self._send(ctx, status("Skipped"))
 
     @commands.command(name="pause")
     async def pause(self, ctx: commands.Context) -> None:
@@ -73,6 +95,9 @@ class MusicCommandExtras:
             await self._send(ctx, "Nothing is playing.")
             return
         voice.pause()
+        clock = self._playback_clocks.get(ctx.guild.id)
+        if clock is not None:
+            clock.pause(self._monotonic())
         self._arm_idle(voice)
         await self._send(ctx, "Paused.")
 
@@ -83,30 +108,16 @@ class MusicCommandExtras:
             await self._send(ctx, "Nothing is paused.")
             return
         voice.resume()
+        clock = self._playback_clocks.get(ctx.guild.id)
+        if clock is not None:
+            clock.resume(self._monotonic())
         self._cancel_idle(ctx.guild.id)
         await self._send(ctx, "Resumed.")
 
     @commands.command(name="queue", aliases=["q"])
-    async def show_queue(self, ctx: commands.Context) -> None:
+    async def show_queue(self, ctx: commands.Context, page: int = 1) -> None:
         queue = self._queue_for(ctx)
-        lines: list[str] = []
-        if queue.current is not None:
-            lines.append(f"**Now:** {queue.current.title}")
-        upcoming = queue.upcoming()
-        if upcoming:
-            lines.append("**Up next:**")
-            for i, track in enumerate(upcoming[:20], start=1):
-                lines.append(f"`{i}.` {track.title}")
-            if len(upcoming) > 20:
-                lines.append(f"…and {len(upcoming) - 20} more")
-        elif queue.current is None:
-            lines.append("_Queue is empty._")
-        if queue.loop_mode is not LoopMode.OFF:
-            lines.append(f"_Loop mode: {queue.loop_mode.value}_")
-        message = "\n".join(lines)
-        if len(message) > 2000:
-            message = message[:1997] + "…"
-        await self._send(ctx, message)
+        await self._send(ctx, queue_page(queue.current, queue.upcoming(), page))
 
     @commands.command(name="nowplaying", aliases=["np"])
     async def nowplaying(self, ctx: commands.Context) -> None:
@@ -114,18 +125,7 @@ class MusicCommandExtras:
         if queue.current is None:
             await self._send(ctx, "Nothing is playing.")
             return
-        track = queue.current
-        duration = (
-            f" ({track.duration_seconds // 60}:{track.duration_seconds % 60:02d})"
-            if track.duration_seconds > 0
-            else ""
-        )
-        requester = (
-            f" — requested by {track.requested_by}" if track.requested_by else ""
-        )
-        await self._send(
-            ctx, f"Now playing: **{track.title}**{duration}{requester}"[:2000]
-        )
+        await self._send(ctx, now_playing(queue.current, self._elapsed(ctx.guild.id)))
 
     @commands.command(name="remove", aliases=["rm"])
     async def remove(self, ctx: commands.Context, position: str) -> None:
@@ -140,7 +140,7 @@ class MusicCommandExtras:
             await self._send(ctx, f"Cannot remove: {exc}")
             return
         self._prefetch_next(ctx.guild.id, queue)
-        await self._send(ctx, f"Removed **{removed.title}**.")
+        await self._send(ctx, status("Removed", removed.title))
 
     @commands.command(name="clear")
     async def clear(self, ctx: commands.Context) -> None:
@@ -167,7 +167,7 @@ class MusicCommandExtras:
             await self._send(ctx, str(exc))
             return
         self._prefetch_next(ctx.guild.id, queue)
-        await self._send(ctx, f"Loop mode: {queue.loop_mode.value}")
+        await self._send(ctx, status("Loop mode", queue.loop_mode.value))
 
     @commands.command(name="volume", aliases=["vol"])
     async def volume(self, ctx: commands.Context, level: int) -> None:
@@ -180,4 +180,4 @@ class MusicCommandExtras:
         voice = ctx.voice_client
         if voice is not None and isinstance(voice.source, discord.PCMVolumeTransformer):
             voice.source.volume = queue.volume
-        await self._send(ctx, f"Volume set to {level}%.")
+        await self._send(ctx, status("Volume", f"{level}%"))

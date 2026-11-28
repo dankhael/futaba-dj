@@ -18,8 +18,8 @@ playlist entries, or the playlist is unavailable, only that video is queued.
 | `!skip` | `!next` | Skips the current track; the queue advances automatically. |
 | `!pause` | | Pauses playback. |
 | `!resume` | | Resumes a paused track. |
-| `!stop` | | Clears the queue and disconnects from voice. |
-| `!queue` | `!q` | Shows the current track and up to 20 upcoming entries. |
+| `!stop` | | Stops playback and clears the queue; voice leaves after the idle timeout. |
+| `!queue [page]` | `!q` | Shows the current track and 20 upcoming entries per page. |
 | `!nowplaying` | `!np` | Shows the currently-playing track. |
 | `!remove <n\|last>` | `!rm` | Removes a queued track by 1-based position, or `last`. |
 | `!clear` | | Clears pending tracks (current keeps playing). |
@@ -29,7 +29,12 @@ playlist entries, or the playlist is unavailable, only that video is queued.
 
 The bot leaves voice after 15 minutes without playback. Paused time counts
 as idle time; resuming cancels the timer. Set `IDLE_DISCONNECT_SECONDS` to a
-positive number to change the timeout. `!stop` disconnects immediately.
+positive number to change the timeout. `!stop` starts the same timer.
+
+Music replies use embeds. Added Track shows the track link, duration, queue
+position and estimated start time; live tracks or unknown durations show
+`unknown` for the estimate. Now Playing shows elapsed playback time and a
+progress bar. Queue pages show 20 upcoming tracks and their total duration.
 
 ## Requirements
 
@@ -164,6 +169,8 @@ cogs/
   music.py                   # Music cog playback and queue progression
   music_commands.py          # queue and simple playback commands
   music_voice.py             # reconnect and empty voice channel lifecycle
+  music_idle.py              # idle voice timeout
+  music_play.py              # play and stop commands
 services/
   track_source.py            # yt-dlp + FFmpeg adapter
   track_metadata.py          # playlist metadata and URL selection
@@ -174,6 +181,8 @@ services/
   loop_control.py            # loop mode transitions
   po_token_cache.py          # PO Token retry cache invalidation
   guild_queue.py             # pure-data per-guild queue (GuildQueue, LoopMode, registry)
+  playback_clock.py          # playback position excluding pauses
+  track_embeds.py            # pure music embed builders
 tests/
   test_guild_queue.py        # queue state tests
   test_music_playback.py     # concurrent playback regression tests

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import time
 from collections.abc import Awaitable, Callable
 
 import discord
@@ -12,16 +13,18 @@ from discord.ext import commands
 
 from cogs.music_commands import MusicCommandExtras
 from cogs.music_idle import MusicIdle
+from cogs.music_play import MusicPlay
 from cogs.music_voice import MusicVoiceEvents
 from services.guild_queue import GuildQueue, GuildQueueRegistry, LoopMode
 from services.loop_control import _break_track_loop_on_failure
+from services.playback_clock import PlaybackClock
+from services.track_embeds import error, now_playing
 from services.track_source import TrackInfo, TrackSource
 
 _LOG_PLAYBACK = logging.getLogger("futaba.playback")
-_UNAVAILABLE = "Could not start any track — every entry was unavailable."
 
 
-class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
+class Music(MusicPlay, MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
     def __init__(
         self,
         bot: commands.Bot,
@@ -29,6 +32,7 @@ class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         queues: GuildQueueRegistry,
         idle_disconnect_seconds: float = 900,
         idle_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.bot = bot
         self._source = source
@@ -45,6 +49,8 @@ class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         self._idle_disconnect_seconds = idle_disconnect_seconds
         self._idle_sleep = idle_sleep
         self._idle_tasks: dict[int, asyncio.Task[None]] = {}
+        self._monotonic = monotonic
+        self._playback_clocks: dict[int, PlaybackClock] = {}
 
     def _lock_for(self, guild_id: int) -> asyncio.Lock:
         return self._locks.setdefault(guild_id, asyncio.Lock())
@@ -77,6 +83,11 @@ class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
             raise commands.NoPrivateMessage("Music commands require a server.")
         return True
 
+    async def cog_before_invoke(self, ctx: commands.Context) -> None:
+        """Remember the channel for later voice lifecycle notices."""
+        if ctx.guild is not None:
+            self._announce_channels[ctx.guild.id] = ctx.channel
+
     async def cog_command_error(
         self, ctx: commands.Context, error: commands.CommandError
     ) -> None:
@@ -98,6 +109,10 @@ class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         self._announce_channels[ctx.guild.id] = ctx.channel
         return self._queues.for_guild(ctx.guild.id)
 
+    def _elapsed(self, guild_id: int) -> int:
+        clock = self._playback_clocks.get(guild_id)
+        return clock.elapsed(self._monotonic()) if clock else 0
+
     async def _announce_skip(
         self, guild_id: int, track: TrackInfo | None, exc: Exception
     ) -> None:
@@ -106,7 +121,7 @@ class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
             return
         try:
             await self._send(
-                channel, f"Skipped **{track.title}** — could not stream it: {exc}"
+                channel, error(f"Skipped {track.title} — could not stream it: {exc}")
             )
         except Exception:
             _LOG_PLAYBACK.exception("failed to announce skipped track")
@@ -160,6 +175,7 @@ class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
                 audio,
                 after=lambda err: self._on_track_end(voice, queue, err),
             )
+            self._playback_clocks[voice.guild.id] = PlaybackClock(self._monotonic())
         except Exception:
             if hasattr(audio, "cleanup"):
                 audio.cleanup()
@@ -339,7 +355,10 @@ class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
         if failed is not None and err is not None:
             await self._announce_skip(guild_id, failed, err)
         if await self._wait_for_connection(voice, queue):
-            await self._run_start(voice, queue)
+            started = await self._run_start(voice, queue)
+            channel = self._announce_channels.get(guild_id)
+            if started is not None and channel is not None:
+                await self._send(channel, now_playing(started, self._elapsed(guild_id)))
         elif self._loading.get(guild_id) is queue:
             self._loading.pop(guild_id, None)
 
@@ -357,162 +376,13 @@ class Music(MusicIdle, MusicVoiceEvents, MusicCommandExtras, commands.Cog):
                 return True
         return False
 
-    # -- commands ---------------------------------------------------------
-
-    @commands.command(name="play")
-    async def play(self, ctx: commands.Context, *, url: str) -> None:
-        """Enqueues a URL/search; starts playback if the bot is idle.
-
-        Playlist URLs (``list=...`` or ``/playlist?...``) enqueue up to
-        100 videos from the playlist.
-
-        Example: ``!play https://youtu.be/dQw4w9WgXcQ``
-        """
-        if not await self._ensure_voice(ctx):
-            return
-        async with ctx.typing():
-            infos = await self._probe_input(ctx, url, many=True)
-            if infos is not None:
-                await self._send(ctx, await self._enqueue_play(ctx, infos))
-
-    async def _probe_input(
-        self, ctx: commands.Context, url: str, *, many: bool
-    ) -> list[TrackInfo] | None:
-        try:
-            if many:
-                return await self._source.probe_many(
-                    url, loop=self.bot.loop, requested_by=str(ctx.author)
-                )
-            info = await self._source.probe(
-                url, loop=self.bot.loop, requested_by=str(ctx.author)
-            )
-            return [info]
-        except Exception as exc:
-            await self._send(ctx, f"Could not load track: {exc}")
-            return None
-
-    async def _enqueue_play(self, ctx: commands.Context, infos: list[TrackInfo]) -> str:
-        guild_id = ctx.guild.id
-        async with self._lock_for(guild_id):
-            queue = self._queue_for(ctx)
-            voice = ctx.voice_client
-            if voice is None or not voice.is_connected():
-                return "Voice connection ended; retry !play."
-            idle = not (voice.is_playing() or voice.is_paused())
-            first_position = len(queue.pending) + 1
-            for info in infos:
-                queue.enqueue(info)
-            if idle and guild_id not in self._loading:
-                self._loading[guild_id] = queue
-                self._cancel_idle(guild_id)
-            else:
-                self._prefetch_next(guild_id, queue)
-                return self._queued_response(infos, first_position)
-        return await self._start_enqueued(voice, queue, len(infos))
-
-    async def _start_enqueued(
-        self, voice: discord.VoiceClient, queue: GuildQueue, count: int
-    ) -> str:
-        generation = self._generations.get(voice.guild.id, 0)
-        track = await self._run_start(voice, queue)
-        if track is None:
-            if (
-                generation != self._generations.get(voice.guild.id, 0)
-                or self._queues.for_guild(voice.guild.id) is not queue
-            ):
-                return "Playback was stopped."
-            if not voice.is_connected() and queue.pending:
-                return "Voice connection interrupted; track remains queued."
-            return _UNAVAILABLE
-        suffix = f" (+{count - 1} more queued)" if count > 1 else ""
-        limit = " (first 100 playlist entries checked)" if count == 100 else ""
-        return f"Now playing: **{track.title}**{suffix}{limit}"
-
-    @staticmethod
-    def _queued_response(infos: list[TrackInfo], position: int) -> str:
-        if len(infos) == 1:
-            return f"Queued **{infos[0].title}** (position #{position})"
-        message = (
-            f"Queued {len(infos)} tracks from playlist "
-            f"(starting at position #{position})."
-        )
-        if len(infos) == 100:
-            message += " Only the first 100 playlist entries were checked."
-        return message
-
-    @commands.command(name="playnext")
-    async def playnext(self, ctx: commands.Context, *, url: str) -> None:
-        """Inserts a track at the front of the queue."""
-        if not await self._ensure_voice(ctx):
-            return
-        async with ctx.typing():
-            infos = await self._probe_input(ctx, url, many=False)
-            if infos is not None:
-                await self._send(ctx, await self._enqueue_playnext(ctx, infos[0]))
-
-    async def _enqueue_playnext(self, ctx: commands.Context, info: TrackInfo) -> str:
-        guild_id = ctx.guild.id
-        async with self._lock_for(guild_id):
-            queue = self._queue_for(ctx)
-            voice = ctx.voice_client
-            if voice is None or not voice.is_connected():
-                return "Voice connection ended; retry !playnext."
-            queue.enqueue_front(info)
-            if voice.is_playing() or voice.is_paused() or guild_id in self._loading:
-                self._prefetch_next(guild_id, queue)
-                return f"Up next: **{info.title}**"
-            self._loading[guild_id] = queue
-            self._cancel_idle(guild_id)
-        generation = self._generations.get(guild_id, 0)
-        track = await self._run_start(voice, queue)
-        return self._playnext_response(voice, queue, generation, track)
-
-    def _playnext_response(
-        self,
-        voice: discord.VoiceClient,
-        queue: GuildQueue,
-        generation: int,
-        track: TrackInfo | None,
-    ) -> str:
-        guild_id = voice.guild.id
-        if (
-            generation != self._generations.get(guild_id, 0)
-            or self._queues.for_guild(guild_id) is not queue
-        ):
-            return "Playback was stopped."
-        if track is None and not voice.is_connected() and queue.pending:
-            return "Voice connection interrupted; track remains queued."
-        return f"Now playing: **{track.title}**" if track else _UNAVAILABLE
-
-    @commands.command(name="stop")
-    async def stop(self, ctx: commands.Context) -> None:
-        """Clears the queue and disconnects from voice."""
-        voice = ctx.voice_client
-        if voice is None:
-            await self._send(ctx, "I am not connected to a voice channel.")
-            return
-        self._generations[ctx.guild.id] = self._generations.get(ctx.guild.id, 0) + 1
-        self._cancel_empty_disconnect(ctx.guild.id)
-        self._cancel_voice_removal(ctx.guild.id)
-        self._cancel_prefetch(ctx.guild.id)
-        self._cancel_idle(ctx.guild.id)
-        self._loading.pop(ctx.guild.id, None)
-        queue = self._queues.for_guild(ctx.guild.id)
-        queue.current = None
-        queue.clear_pending()
-        self._queues.drop(ctx.guild.id)
-        await voice.disconnect()
-        await self._send(ctx, "Stopped and disconnected.")
-
 
 async def setup(bot: commands.Bot) -> None:
-    from bot import _read_idle_disconnect_seconds
-
     await bot.add_cog(
         Music(
             bot,
             TrackSource.with_defaults(),
             GuildQueueRegistry(),
-            idle_disconnect_seconds=_read_idle_disconnect_seconds(),
+            idle_disconnect_seconds=float(getattr(bot, "idle_disconnect_seconds", 900)),
         )
     )
