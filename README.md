@@ -28,8 +28,9 @@ playlist entries, or the playlist is unavailable, only that video is queued.
 | `!volume <0..200>` | `!vol` | Sets playback volume in percent. Persists across queued tracks. |
 
 The bot leaves voice after 15 minutes without playback. Paused time counts
-as idle time; resuming cancels the timer. Set `IDLE_DISCONNECT_SECONDS` to a
-positive number to change the timeout. `!stop` starts the same timer.
+as idle time because the bot occupies voice without producing audio; resuming
+cancels the timer. Set `IDLE_DISCONNECT_SECONDS` to a positive number to change
+the timeout. `!stop` starts the same timer.
 
 Music replies use embeds. Added Track shows the track link, duration, queue
 position and estimated start time; live tracks or unknown durations show
