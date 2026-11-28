@@ -38,11 +38,14 @@ def _page_intro(pages: tuple[HelpEntry, ...], index: int, prefix: str) -> str:
 def _add_command_fields(embed: discord.Embed, page: HelpEntry) -> None:
     lines = [_command_line(command) for command in page.commands]
     while lines and len(embed.fields) < 25:
+        budget = min(1024, 6000 - len(embed) - len("Commands"))
+        if budget <= 0:
+            break
         chunk = []
-        while lines and len("\n".join([*chunk, lines[0]])) <= 1024:
+        while lines and len("\n".join([*chunk, lines[0]])) <= budget:
             chunk.append(lines.pop(0))
         if not chunk:
-            chunk.append(_clip(lines.pop(0), 1024))
+            chunk.append(_clip(lines.pop(0), budget))
         embed.add_field(name="Commands", value="\n".join(chunk), inline=False)
 
 
@@ -55,13 +58,13 @@ def page_embed(pages: tuple[HelpEntry, ...], index: int, prefix: str) -> discord
         color=discord.Color.blurple(),
     )
     embed.set_author(name=f"Page {index + 1}/{len(pages)}")
-    _add_command_fields(embed, page)
     embed.set_footer(
         text=(
             f"Use {prefix}help <command> for details · "
             f"{prefix}help <category> jumps to a page"
         )
     )
+    _add_command_fields(embed, page)
     return embed
 
 
@@ -79,14 +82,9 @@ def _example_blocks(examples: Sequence[str], prefix: str) -> str:
     return "\n".join(blocks)
 
 
-def detail_embed(command: commands.Command, prefix: str) -> discord.Embed:
-    """Build a command card; e.g. a play card includes usage and examples."""
-    help_text = (command.help or command.short_doc).strip()
-    embed = discord.Embed(
-        title=f"Help for command: {command.name}",
-        description=_clip(help_text, 4096),
-        color=discord.Color.blurple(),
-    )
+def _add_detail_fields(
+    embed: discord.Embed, command: commands.Command, prefix: str
+) -> None:
     signature = f" {command.signature}" if command.signature else ""
     embed.add_field(
         name="Usage",
@@ -102,11 +100,25 @@ def detail_embed(command: commands.Command, prefix: str) -> discord.Embed:
         embed.add_field(
             name="Examples", value=_example_blocks(examples, prefix), inline=False
         )
+
+
+def detail_embed(command: commands.Command, prefix: str) -> discord.Embed:
+    """Build a command card; e.g. a play card includes usage and examples."""
+    help_text = (command.help or command.short_doc).strip()
+    embed = discord.Embed(
+        title=f"Help for command: {command.name}",
+        description=_clip(help_text, 4096),
+        color=discord.Color.blurple(),
+    )
+    _add_detail_fields(embed, command, prefix)
+    embed.description = _clip(
+        embed.description, 6000 - len(embed) + len(embed.description)
+    )
     return embed
 
 
 def command_options(page: HelpEntry) -> list[discord.SelectOption]:
-    """Build up to 25 options for the current page."""
+    """Build current options; e.g. a page with 30 commands shows the first 25."""
     return [
         discord.SelectOption(
             label=_clip(command.name, 100),

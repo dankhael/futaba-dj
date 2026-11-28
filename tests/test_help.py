@@ -64,6 +64,8 @@ class FakeMessage:
         self.missing = missing
 
     async def delete(self) -> None:
+        if self.missing:
+            raise discord.NotFound(FakeHTTPResponse(), "missing")
         self.deleted = True
 
     async def edit(self, **kwargs: object) -> None:
@@ -75,6 +77,21 @@ class FakeMessage:
 class FakeHTTPResponse:
     status = 404
     reason = "Not Found"
+
+
+class FakeHelpContext:
+    clean_prefix = "!"
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self.channel = self
+        self.command: commands.Command | None = None
+        self.author = FakeAuthor()
+        self.sent: list[dict[str, object]] = []
+
+    async def send(self, **kwargs: object) -> FakeMessage:
+        self.sent.append(kwargs)
+        return FakeMessage()
 
 
 def sample_pages() -> tuple[HelpEntry, ...]:
@@ -144,17 +161,73 @@ def test_embed_and_options_limits() -> None:
     assert len(detail_embed(many[0], "!").description) <= 4096
     assert len(detail_embed(many[0], "!").fields[-1].value) <= 1024
     assert detail_embed(many[0], "!").fields[-1].value.endswith("```")
+    assert len(page_embed((page,), 0, "!")) <= 6000
+    assert len(detail_embed(many[0], "!")) <= 6000
 
 
-def test_view_navigation_select_denial_close_and_timeout() -> None:
+def test_stale_select_value_returns_private_error() -> None:
+    async def scenario() -> None:
+        view = HelpView(sample_pages(), 0, "!", FakeAuthor())
+        view.select._values = ["not-here"]
+        interaction = FakeInteraction(2, 3)
+        await view.select.callback(interaction)
+        assert interaction.response.sent[0][1]["ephemeral"] is True
+
+    asyncio.run(scenario())
+
+
+def test_stale_select_value_resolves_previous_page_command() -> None:
+    async def scenario() -> None:
+        view = HelpView(sample_pages(), 0, "!", FakeAuthor())
+        view.select._values = ["help"]
+        await view.next.callback(FakeInteraction())
+        interaction = FakeInteraction(2, 3)
+        await view.select.callback(interaction)
+        assert (
+            interaction.response.sent[0][1]["embed"].title == "Help for command: help"
+        )
+
+    asyncio.run(scenario())
+
+
+def test_close_survives_deleted_message() -> None:
+    async def scenario() -> None:
+        view = HelpView(sample_pages(), 0, "!", FakeAuthor())
+        view.message = FakeMessage(missing=True)
+        await view.close.callback(FakeInteraction())
+        assert view.is_finished()
+
+    asyncio.run(scenario())
+
+
+def test_view_navigation_updates_options_and_edges() -> None:
     async def scenario() -> None:
         view = HelpView(sample_pages(), 0, "!", FakeAuthor())
         assert [button.disabled for button in view.children[:2]] == [True, True]
+        await view.next.callback(FakeInteraction())
+        assert view.index == 1 and view.select.options[0].label == "play"
+        await view.previous.callback(FakeInteraction())
+        assert view.index == 0
         await view.last.callback(FakeInteraction())
         assert view.index == 2 and view.select.options[0].label == "queue"
         assert [button.disabled for button in view.children[2:4]] == [True, True]
         await view.first.callback(FakeInteraction())
         assert view.index == 0 and view.select.options[0].label == "help"
+
+    asyncio.run(scenario())
+
+
+def test_empty_category_disables_select() -> None:
+    view = HelpView(
+        (HelpEntry(HelpCategory("Empty", "Empty"), ()),), 0, "!", FakeAuthor()
+    )
+    assert view.select.disabled
+    assert view.select.options[0].label == "No commands available"
+
+
+def test_view_restricts_buttons_but_allows_private_select() -> None:
+    async def scenario() -> None:
+        view = HelpView(sample_pages(), 0, "!", FakeAuthor())
         outsider = FakeInteraction(2)
         assert not await view.interaction_check(outsider)
         assert outsider.response.sent[0][1]["ephemeral"] is True
@@ -164,6 +237,13 @@ def test_view_navigation_select_denial_close_and_timeout() -> None:
         view.select._values = ["help"]
         await view.select.callback(menu)
         assert menu.response.sent[0][1]["ephemeral"] is True
+
+    asyncio.run(scenario())
+
+
+def test_view_close_and_timeout() -> None:
+    async def scenario() -> None:
+        view = HelpView(sample_pages(), 0, "!", FakeAuthor())
         message = FakeMessage()
         view.message = message
         await view.close.callback(FakeInteraction())
@@ -180,42 +260,93 @@ def test_argument_resolution_prefers_commands_then_categories() -> None:
     async def scenario() -> None:
         bot = _build_bot()
         try:
-
-            class FakeHelpContext:
-                clean_prefix = "!"
-                author = FakeAuthor()
-
-                def __init__(self) -> None:
-                    self.bot = bot
-                    self.channel = self
-                    self.sent: list[dict[str, object]] = []
-
-                async def send(self, **kwargs: object) -> FakeMessage:
-                    self.sent.append(kwargs)
-                    return FakeMessage()
-
-            ctx = FakeHelpContext()
+            ctx = FakeHelpContext(bot)
             help_command = bot.help_command
             help_command.context = ctx
-            help_command.verify_checks = False
-
-            async def prepare(_ctx: object, _command: object) -> None:
-                return None
-
-            help_command.prepare_help_command = prepare
             bot.add_command(make_command("queue", "Queue", aliases=("q",)))
             bot.add_command(make_command("nowplaying", "Playback", aliases=("np",)))
             for argument, expected in (
                 ("queue", "Help for command: queue"),
                 ("Queue", "Help for command: queue"),
                 ("np", "Help for command: nowplaying"),
-                ("playback", "Playback"),
             ):
                 await help_command.command_callback(ctx, command=argument)
                 assert ctx.sent[-1]["embed"].title == expected
-            await help_command.command_callback(ctx, command="absent")
+        finally:
+            await bot.close()
+
+    asyncio.run(scenario())
+
+
+def test_category_argument_is_case_insensitive_and_stripped() -> None:
+    async def scenario() -> None:
+        bot = _build_bot()
+        try:
+            ctx = FakeHelpContext(bot)
+            bot.help_command.context = ctx
+            for argument in ("playback", " Playback "):
+                await bot.help_command.command_callback(ctx, command=argument)
+                assert ctx.sent[-1]["embed"].title == "Playback"
+        finally:
+            await bot.close()
+
+    asyncio.run(scenario())
+
+
+def test_help_landing_methods() -> None:
+    async def scenario() -> None:
+        bot = _build_bot()
+        try:
+            ctx = FakeHelpContext(bot)
+            help_command = bot.help_command
+            help_command.context = ctx
+            await help_command.command_callback(ctx, command=None)
+            assert ctx.sent[-1]["embed"].title == "Getting Started"
+            await help_command.send_bot_help(help_command.get_bot_mapping())
+            assert ctx.sent[-1]["embed"].title == "Getting Started"
+            await help_command.send_cog_help(commands.Cog())
+            assert ctx.sent[-1]["embed"].title == "Getting Started"
+        finally:
+            await bot.close()
+
+    asyncio.run(scenario())
+
+
+def test_missing_command_shows_error_card() -> None:
+    async def scenario() -> None:
+        bot = _build_bot()
+        try:
+            ctx = FakeHelpContext(bot)
+            bot.help_command.context = ctx
+            await bot.help_command.command_callback(ctx, command="absent")
             assert (
                 "No command or category named 'absent'."
+                in ctx.sent[-1]["embed"].description
+            )
+        finally:
+            await bot.close()
+
+    asyncio.run(scenario())
+
+
+async def deny_command(_ctx: commands.Context) -> bool:
+    """Reject a fake command; e.g. help should then hide it."""
+    return False
+
+
+def test_checked_command_is_not_shown_in_direct_help() -> None:
+    async def scenario() -> None:
+        bot = _build_bot()
+        try:
+            command = make_command("restricted", "Playback")
+
+            command.add_check(deny_command)
+            bot.add_command(command)
+            ctx = FakeHelpContext(bot)
+            bot.help_command.context = ctx
+            await bot.help_command.command_callback(ctx, command="restricted")
+            assert (
+                "No command or category named 'restricted'."
                 in ctx.sent[-1]["embed"].description
             )
         finally:

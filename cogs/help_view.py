@@ -20,10 +20,20 @@ class HelpSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         command = next(
-            command
-            for command in self.owner.pages[self.owner.index].commands
-            if command.name == self.values[0]
+            (
+                command
+                for page in self.owner.pages
+                for command in page.commands
+                if command.name == self.values[0]
+            ),
+            None,
         )
+        if command is None:
+            await interaction.response.send_message(
+                "That command is no longer available; open help again.",
+                ephemeral=True,
+            )
+            return
         await interaction.response.send_message(
             embed=detail_embed(command, self.owner.prefix), ephemeral=True
         )
@@ -45,11 +55,8 @@ class HelpView(discord.ui.View):
         self._sync_controls()
 
     def _sync_controls(self) -> None:
-        for item in self.children:
-            if isinstance(item, discord.ui.Button):
-                item.disabled = (item.label in ("<<", "<") and self.index == 0) or (
-                    item.label in (">", ">>") and self.index == len(self.pages) - 1
-                )
+        self.first.disabled = self.previous.disabled = self.index == 0
+        self.next.disabled = self.last.disabled = self.index == len(self.pages) - 1
         options = command_options(self.pages[self.index])
         self.select.disabled = not options
         self.select.options = options or [
@@ -59,7 +66,8 @@ class HelpView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if (
             isinstance(interaction.data, dict)
-            and interaction.data.get("component_type") == 3
+            and interaction.data.get("component_type")
+            == discord.ComponentType.select.value
         ):
             return True
         if interaction.user.id == self.author.id:
@@ -111,12 +119,13 @@ class HelpView(discord.ui.View):
     ) -> None:
         await interaction.response.defer()
         if self.message is not None:
-            await self.message.delete()
+            with suppress(discord.HTTPException):
+                await self.message.delete()
         self.stop()
 
     async def on_timeout(self) -> None:
         for item in self.children:
             item.disabled = True
         if self.message is not None:
-            with suppress(discord.NotFound):
+            with suppress(discord.HTTPException):
                 await self.message.edit(view=self)

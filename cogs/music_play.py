@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands
 
 from services.guild_queue import GuildQueue, LoopMode
+from services.help_catalog import PLAYBACK, VOICE_SETTINGS
 from services.track_embeds import (
     added_track,
     error,
@@ -27,7 +28,7 @@ class MusicPlay:
     @commands.command(
         name="play",
         extras={
-            "category": "Playback",
+            "category": PLAYBACK.name,
             "examples": [
                 "!play https://youtu.be/dQw4w9WgXcQ",
                 "!play never gonna give you up",
@@ -137,7 +138,7 @@ class MusicPlay:
     @commands.command(
         name="playnext",
         extras={
-            "category": "Playback",
+            "category": PLAYBACK.name,
             "examples": ["!playnext never gonna give you up"],
         },
     )
@@ -186,7 +187,7 @@ class MusicPlay:
             return error("Voice connection interrupted; track remains queued.")
         return track_started(track) if track else error(_UNAVAILABLE)
 
-    @commands.command(name="stop", extras={"category": "Playback"})
+    @commands.command(name="stop", extras={"category": PLAYBACK.name})
     async def stop(self, ctx: commands.Context) -> None:
         """Stop playback and clear the queue; idle timeout leaves voice."""
         voice = ctx.voice_client
@@ -207,7 +208,7 @@ class MusicPlay:
         self._arm_idle(voice)
         await self._send(ctx, status("Stopped", "Voice will leave after inactivity."))
 
-    @commands.command(name="leave", extras={"category": "Voice & Settings"})
+    @commands.command(name="leave", extras={"category": VOICE_SETTINGS.name})
     async def leave(self, ctx: commands.Context) -> None:
         """Clear playback and leave voice immediately."""
         voice = ctx.voice_client

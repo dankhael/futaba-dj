@@ -20,6 +20,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Discord music bot built on `discord.py[voice]` with `commands.Bot` (prefix `!`). Layered into:
 
 - [bot.py](bot.py) — entry point: intents, env, loads cogs, runs the client.
+- [cogs/help_command.py](cogs/help_command.py) — help argument resolution and command visibility.
+- [cogs/help_view.py](cogs/help_view.py) — category navigation and private command selection.
+- [services/help_catalog.py](services/help_catalog.py) — ordered categories and command grouping.
+- [services/help_embeds.py](services/help_embeds.py) — help page and command detail embeds.
 - [cogs/music.py](cogs/music.py) — `Music` cog playback, voice lifecycle, `play`, `playnext`, and `stop`.
 - [cogs/music_commands.py](cogs/music_commands.py) — inherited queue and simple playback commands.
 - [cogs/music_voice.py](cogs/music_voice.py) — inherited voice state listener, reconnect handling, and empty-channel grace period.
