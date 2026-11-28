@@ -48,14 +48,25 @@ A `.env` file at the repo root with `DISCORD_TOKEN=...` is also picked up automa
 
 ```bash
 cp .env.example .env   # set DISCORD_TOKEN
-docker compose build --no-cache bot
+docker compose build bot
 docker compose up -d
 docker compose logs -f
 ```
 
-The image is based on `python:3.12-slim` and includes FFmpeg and Deno. Use
-`docker compose build --no-cache bot` when refreshing yt-dlp; a normal rebuild
-can reuse the pip installation layer.
+The image is based on `python:3.12-slim` and includes FFmpeg and Deno 2.9.8.
+`requirements.lock` pins runtime packages, including davey 0.1.6, while
+`yt-dlp` and `yt-dlp-ejs` track YouTube. The Dockerfile installs the lock.
+
+To refresh only those two package versions, run `scripts/refresh-ytdlp.sh`.
+It rebuilds without cache, runs a YouTube extraction smoke test in the new
+image, then replaces the bot only if the test succeeds. A weekly cron entry
+can call it from this directory; review the logs before relying on it.
+The script is provided but no cron job is installed.
+
+To update fixed packages, change their exact versions in
+`requirements.lock`, test a clean Docker build, and update the Deno tag in
+`Dockerfile` when updating Deno. Keep the provider plugin version equal to
+the sidecar tag in `docker-compose.yml`.
 
 ### YouTube cookies (required on VPS / datacenter IPs)
 
