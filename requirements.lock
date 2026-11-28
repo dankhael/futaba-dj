@@ -7,7 +7,7 @@ attrs==26.1.0
 audioop-lts==0.2.2; python_version >= "3.13"
 bgutil-ytdlp-pot-provider==2.0.0
 brotli==1.2.0
-certifi==2026.7.22
+certifi==2026.11.20
 cffi==2.1.1
 charset-normalizer==3.5.1
 davey==0.1.6

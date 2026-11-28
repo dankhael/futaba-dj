@@ -71,6 +71,16 @@ It rebuilds without cache, runs a YouTube extraction smoke test in the new
 image, then replaces the bot only if the test succeeds. A weekly cron entry
 can call it from this directory; review the logs before relying on it.
 The script is provided but no cron job is installed.
+It requires the latest PyPI yt-dlp version during build, so incompatible
+fixed dependencies fail the build instead of silently installing an older
+yt-dlp. Update the affected pin in `requirements.lock` and retry in that case.
+
+Example weekly crontab entry (replace the repo path; install manually after
+reviewing the smoke test on the host):
+
+```cron
+0 4 * * 1 cd /path/to/futaba_dj && ./scripts/refresh-ytdlp.sh >> refresh-ytdlp.log 2>&1
+```
 
 To update fixed packages, change their exact versions in
 `requirements.lock`, test a clean Docker build, and update the Deno tag in

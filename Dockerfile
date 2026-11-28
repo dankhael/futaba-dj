@@ -15,7 +15,12 @@ WORKDIR /app
 
 # Copy the requirements file and install dependencies
 COPY requirements.lock requirements.lock
-RUN pip install --no-cache-dir -r requirements.lock
+ARG YTDLP_VERSION
+RUN if [ -n "$YTDLP_VERSION" ]; then \
+      pip install --no-cache-dir -r requirements.lock "yt-dlp[default]==$YTDLP_VERSION"; \
+    else \
+      pip install --no-cache-dir -r requirements.lock; \
+    fi
 
 # Copy the rest of the application code to the container
 COPY . .
